@@ -894,10 +894,10 @@ def cmd_hunt_cql(ctx: click.Context, cluster_id: int, llm: bool) -> None:
 
 
 @cli.command("export-site")
-@click.option("--out", "out_dir", type=click.Path(path_type=Path), default=Path("_site"), show_default=True, help="Output directory for the static GitHub Pages bundle.")
+@click.option("--out", "out_dir", type=click.Path(path_type=Path), default=Path("_site"), show_default=True, help="Output directory for the offline static snapshot bundle.")
 @click.option("--fallback-demo/--no-fallback-demo", default=True, show_default=True, help="Seed demo dataset if the database has no clusters yet.")
 @click.option("--max-clusters", default=150, show_default=True, type=int, help="Maximum clusters to include in static snapshot.")
-@click.option("--mode", "source_mode", default="live", show_default=True, type=click.Choice(["live", "demo"]), help="Snapshot mode label displayed in the hosted static test banner.")
+@click.option("--mode", "source_mode", default="live", show_default=True, type=click.Choice(["live", "demo"]), help="Snapshot mode label displayed in the static snapshot banner.")
 @click.pass_context
 def cmd_export_site(
     ctx: click.Context,
@@ -906,7 +906,7 @@ def cmd_export_site(
     max_clusters: int,
     source_mode: str,
 ) -> None:
-    """Export a self-contained static GitHub Pages site with the ASTIC UI and live JSON snapshots."""
+    """Export a self-contained offline static snapshot of the ASTIC UI and live JSON data."""
     db = _get_db(ctx)
     res = export_static_site(
         db,

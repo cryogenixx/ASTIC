@@ -40,7 +40,7 @@ jobs:
           PYTHONPATH: backend
         run: python -m unittest discover -s backend/tests -v
 
-      - name: Smoke-test static GitHub Pages exporter
+      - name: Smoke-test offline static snapshot exporter
         run: |
           ./astic --db /tmp/astic-ci.db seed-demo
           ./astic --db /tmp/astic-ci.db export-site --out /tmp/astic-site --mode demo
@@ -48,6 +48,9 @@ jobs:
           test -f /tmp/astic-site/api-data/clusters.json
           test -f /tmp/astic-site/api-data/digests.json
           test -f /tmp/astic-site/api-data/sources.json
+          test -f /tmp/astic-site/api-data/iocs.json
+          test -f /tmp/astic-site/api-data/adversary.json
+          test -f /tmp/astic-site/api-data/hunts.json
           test -f /tmp/astic-site/digests/trend_3d.md
           test -f /tmp/astic-site/digests/trend_3d.html
           test -f /tmp/astic-site/digests/misp-bundle.json

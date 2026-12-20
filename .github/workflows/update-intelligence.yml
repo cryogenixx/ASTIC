@@ -1,8 +1,8 @@
-name: Update Intelligence & Deploy GitHub Pages
+name: Update Intelligence & Digests
 
 on:
   schedule:
-    # Automatically refresh all 23 live CTI feeds, enrich CVEs, and redeploy Pages every 6 hours
+    # Automatically refresh all 33 live CTI feeds, enrich CVEs/IOCs, and export digests every 6 hours
     - cron: "0 */6 * * *"
   push:
     branches: ["main", "initial-astic"]
@@ -18,18 +18,14 @@ on:
 
 permissions:
   contents: read
-  pages: write
-  id-token: write
 
 concurrency:
-  group: "astic-pages"
+  group: "astic-intel-update"
   cancel-in-progress: false
 
 jobs:
-  build-intelligence-site:
+  update-intelligence:
     runs-on: ubuntu-latest
-    outputs:
-      pages_enabled: ${{ steps.pages.outcome == 'success' }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -62,7 +58,7 @@ jobs:
           ./astic ingest
           ./astic alerts evaluate
 
-      - name: Export self-contained GitHub Pages test site
+      - name: Export self-contained offline snapshot and digests
         run: |
           MODE="live"
           if [ "${{ inputs.skip_live_ingest }}" = "true" ]; then
@@ -112,32 +108,9 @@ jobs:
           path: _site/digests/
           retention-days: 14
 
-      - name: Upload full static test site bundle artifact
+      - name: Upload offline static dashboard snapshot artifact
         uses: actions/upload-artifact@v4
         with:
-          name: astic-pages-site
+          name: astic-snapshot
           path: _site/
           retention-days: 14
-
-      - name: Configure GitHub Pages
-        id: pages
-        continue-on-error: true
-        uses: actions/configure-pages@v5
-
-      - name: Upload GitHub Pages artifact
-        if: ${{ steps.pages.outcome == 'success' }}
-        uses: actions/upload-pages-artifact@v3
-        with:
-          path: "_site"
-
-  deploy-pages:
-    needs: build-intelligence-site
-    if: ${{ needs.build-intelligence-site.outputs.pages_enabled == 'true' }}
-    runs-on: ubuntu-latest
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
-    steps:
-      - name: Deploy ASTIC test site to GitHub Pages
-        id: deployment
-        uses: actions/deploy-pages@v4

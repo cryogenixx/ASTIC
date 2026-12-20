@@ -2,41 +2,49 @@
   <img src="assets/astic-logo.png" alt="ASTIC Logo" width="180" />
 </p>
 
-# ASTIC — Cyber Threat Intelligence & Vulnerability RSS Aggregator
+# ASTIC — Cyber Threat Intelligence, Adversary & Hunt Aggregator
 
-ASTIC aggregates cybersecurity RSS/Atom/RDF feeds and CISA KEV JSON bulletins across:
+ASTIC aggregates **33 curated cybersecurity RSS/Atom/RDF/JSON feeds** across vulnerabilities, adversary campaigns, ransomware leak sites, expiring IOCs, tradecraft, and detection rules:
 
 - **CVE & KEV Releases** (CISA KEV Catalog)
 - **Gov & CERT Bulletins** (CISA Advisories, UK NCSC, CERT-EU, JPCERT/CC)
 - **Major Vendor Advisories** (Microsoft MSRC, Cisco PSIRT, Fortinet FortiGuard, Palo Alto Networks)
-- **Active Adversary Campaigns** (Google Threat Intelligence / Mandiant, Unit 42, Huntress)
-- **Detection Content** (SigmaHQ, Elastic Detection Rules, Nuclei Templates)
-- **Supply Chain & OSS Security** (GitHub Security Blog, Socket.dev)
-- **Tradecraft & News** (The DFIR Report, Red Canary, SANS ISC, BleepingComputer, The Hacker News, Krebs on Security)
+- **Active Adversary Campaigns & Leak Sites** (CrowdStrike, Google Threat Intelligence / Mandiant, Unit 42, Cisco Talos, Huntress, Ransomware.live)
+- **Detection Content** (SigmaHQ, Elastic Detection Rules, Nuclei Templates, YARA-Forge, Neo23x0 Signature-Base)
+- **Tradecraft & Short-Lived IOCs** (LOLDrivers, LOLRMM, abuse.ch ThreatFox, URLhaus, MalwareBazaar, The DFIR Report, Red Canary, SANS ISC)
+- **Supply Chain & Security News** (GitHub Security Blog, Socket.dev, BleepingComputer, The Hacker News, Krebs on Security)
 
 ## Key Capabilities
 
-1. **Hybrid Story Clustering (`backend/astic/clustering.py`)**
+1. **Hybrid Attack-Vector Clustering (`backend/astic/clustering.py`)**
    - **Stage 1 (Deterministic):** Correlates stories sharing CVE IDs or matching threat-actor / vendor + attack-vector pairs.
-   - **Stage 2 (Local Semantic TF-IDF):** Clusters multi-source reporting about the same attack vector or supply-chain/tradecraft incident even before a CVE exists.
-   - **Stage 3 (Optional LLM Synthesis):** Set `ASTIC_LLM_API_KEY` (OpenAI-compatible) to generate executive cluster titles & summaries automatically. Everything runs 100% locally without an API key by default.
+   - **Stage 2 (Local Semantic TF-IDF + Pyramid of Pain Boost):** Clusters multi-source reporting around the same attack vector (including RMM Tool Abuse and BYOVD/LOLBins) and prioritizes durable behavioral TTPs over ephemeral indicators.
+   - **Stage 3 (Optional LLM Synthesis):** Set `ASTIC_LLM_API_KEY` (OpenAI-compatible) to synthesize executive cluster titles, summaries, and refined CQL hunts. Everything runs 100% locally without an API key by default.
 2. **Vulnerability & Exploit Scoring (`backend/astic/enrichment.py`)**
    - Live enrichment from **CISA KEV**, **FIRST.org EPSS**, and **CVE.org** (plus optional NVD API v2 via `ASTIC_NVD_API_KEY`).
-   - Derives **Exploit Maturity** (`Weaponized (CISA KEV)` → `Active Exploitation` → `PoC Observed` → `Unproven`) and a composite **Priority Score (0–100)**.
-3. **Full Source Management (CRUD)**
-   - Add, update, test, enable/disable, or remove RSS/Atom/RDF/CISA-KEV sources via the CLI, REST API, or Web Dashboard.
-4. **CLI Briefings, Webhooks & Web Dashboard**
-   - Terminal ANSI digest, Markdown report, JSON export, Slack/Discord webhooks, FastAPI built-in web UI, and Vite React/TypeScript frontend.
+   - Negation-aware **Exploit Maturity** (`Weaponized (CISA KEV)` → `Active Exploitation` → `PoC Observed` → `Unproven`) and composite **Priority Score (0–100)**.
+3. **Adversary Activity Center (`backend/astic/intel_feeds.py`)**
+   - **Org Watch Profile:** Configure your monitored domains, sectors, and peer keywords for live early-warning highlights.
+   - **Ransomware Leak-Site Tracker:** Ingests Ransomware.live victim posts and flags sector/peer matches.
+   - **IAB & Infostealer Domain Watch:** Track underground access listings and stealer-log domain mentions (with on-demand Hudson Rock Cavalier OSINT lookups and triage workflow).
+   - **Tradecraft Trends:** Tracks RMM abuse (LOLRMM), BYOVD drivers (LOLDrivers), LOLBins, and stealer campaigns mapped to MITRE ATT&CK.
+4. **Expiring IOCs & Pyramid of Pain (`backend/astic/database.py`, `backend/astic/misp_export.py`)**
+   - Ingests hashes, IPs, domains, and URLs from abuse.ch (ThreatFox, URLhaus, MalwareBazaar) and LOLDrivers with confidence scores, first-seen timestamps, and automatic TTL expiration (IP 7d, URL 14d, Domain/Hash 30d, BYOVD driver 180d).
+   - Expired indicators are automatically excluded from **MISP 2.4+** exports and active IOC CQL sweeps.
+5. **Draft CrowdStrike LogScale CQL Hunts (`backend/astic/hunt_cql.py`)**
+   - Generates tailored behavioral CrowdStrike LogScale CQL hunt packages (`DriverLoad`, `ProcessRollup2`, `NetworkConnectIP4`, IdP logs) paired with an active-only IOC sweep query for any cluster.
+6. **Dual Signature Themes & Full Source CRUD**
+   - Toggle between **High-Contrast CRT / 300ZX Digi-Dash Dark Mode** and **Glacial Light Grey + Icy Blue Light Mode**, and manage all 33+ feeds via CLI, REST API, or Web Dashboard.
 
 ## Quick Start
 
 ### 1. CLI, Scheduled Digests & Email Briefs
 
 ```bash
-# Load realistic sample CTI stories (useful offline or for first inspection)
+# Load realistic sample CTI stories, IOCs, and adversary telemetry (offline/demo)
 ./astic seed-demo
 
-# Or pull live RSS feeds, enrich CVEs (KEV/EPSS/CVSS), and cluster stories
+# Pull live RSS/JSON feeds, enrich CVEs (KEV/EPSS/CVSS), ingest IOCs, and cluster stories
 ./astic ingest
 
 # Daily Tactical Digest (24h), 3-Day Trend Report (72h), or Weekly Digest (7d)
@@ -58,7 +66,19 @@ ASTIC aggregates cybersecurity RSS/Atom/RDF feeds and CISA KEV JSON bulletins ac
 ./astic notify --cadence daily --webhook "https://hooks.slack.com/services/..." --min-score 60
 ```
 
-### 2. Manage Sources from CLI
+### 2. Expiring IOCs & Draft CQL Hunts
+
+```bash
+# List active IOCs (add --include-expired to inspect auto-expired entries)
+./astic iocs list
+./astic iocs add --type ip --value 198.51.100.42 --family "RansomHub" --ttl-days 7
+./astic iocs expire
+
+# Generate a draft CrowdStrike LogScale CQL hunt package for any cluster ID
+./astic hunt-cql 1
+```
+
+### 3. Manage Sources from CLI
 
 ```bash
 ./astic sources list
@@ -68,16 +88,19 @@ ASTIC aggregates cybersecurity RSS/Atom/RDF feeds and CISA KEV JSON bulletins ac
 ./astic sources remove 5
 ```
 
-### 3. Scheduled Background Polling, MISP Export & Watchlist Alerts
+### 4. Scheduled Background Polling, MISP Export & Watchlist Alerts
 
 ```bash
 # Poll only due feeds (honors each source's poll_interval_minutes) & evaluate watchlist rules
 ./astic poll-once
 
-# Export MISP 2.4+ Core Format JSON (single cluster or bulk bundle) or push to MISP server
+# Export MISP 2.4+ Core Format JSON (with active non-expired IOCs) or push to MISP server
 ./astic export-misp --hours 72 --min-score 50 -o misp-bundle.json
 ./astic export-misp --cluster-id 1 --tlp tlp:amber -o cluster-1-misp.json
 ./astic export-misp --kev-only --push
+
+# Export an offline self-contained HTML snapshot + Markdown/HTML digests
+./astic export-site --out _site
 
 # Manage custom watchlist alerting rules
 ./astic alerts list-rules
@@ -89,7 +112,14 @@ ASTIC aggregates cybersecurity RSS/Atom/RDF feeds and CISA KEV JSON bulletins ac
 
 Ready-to-use `cron` and `systemd` timer templates are included under `deploy/` (`deploy/astic.cron`, `deploy/astic-poll.service`, `deploy/astic-poll.timer`).
 
-### 4. Authentication, Per-User Sessions, TOTP MFA & Okta OIDC SSO
+### 5. Private GitHub Actions Automation
+
+Two workflows run automatically in your private GitHub repository:
+
+- **`.github/workflows/ci.yml` (`ASTIC CI`):** Verifies built-in UI JavaScript syntax, runs the Python unit test suite, and smoke-tests the offline snapshot exporter on every push and PR.
+- **`.github/workflows/update-intelligence.yml` (`Update Intelligence & Digests`):** Runs every 6 hours (`cron: "0 */6 * * *"`) or on manual dispatch, caches `data/astic.db` for 3-day/weekly trend continuity, ingests all 33 live feeds, evaluates watchlist alerts, posts a Top-5 threat summary to the GitHub Actions run summary, and uploads private downloadable artifacts (`astic-digests` and `astic-snapshot`).
+
+### 6. Authentication, Per-User Sessions, TOTP MFA & Okta OIDC SSO
 
 ASTIC protects all API and web routes with per-user `HttpOnly` sessions by default (`ASTIC_AUTH_ENABLED=true`):
 
@@ -110,7 +140,7 @@ ASTIC protects all API and web routes with per-user `HttpOnly` sessions by defau
 ./astic users okta-status
 ```
 
-### 5. Run the Web Dashboard
+### 7. Run the Web Dashboard
 
 **Option A — Instant built-in UI (served directly by FastAPI, with automatic background polling & auth):**
 

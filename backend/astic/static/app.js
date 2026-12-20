@@ -228,7 +228,7 @@ async function staticApiFetch(path, options = {}) {
       check_interval_seconds: 21600,
       last_poll_at: data.meta.generated_at,
       last_poll_summary: "GitHub Actions refreshes live feeds every 6h",
-      summary: "GitHub Pages static snapshot active (auto-refreshed every 6h via GitHub Actions).",
+      summary: "Offline static snapshot active (auto-refreshed every 6h via GitHub Actions).",
       due_source_count: 0,
       enabled_sources: data.sources.filter((s) => s.enabled).length,
     };
@@ -568,7 +568,7 @@ async function staticApiFetch(path, options = {}) {
     return item || {};
   }
   if (p === "/api/adversary/exposures/check-domain" && method === "POST") {
-    return { ok: false, domain: qs.get("domain") || "", error: "Live Hudson Rock OSINT queries require the ASTIC backend server (blocked by browser CORS on static GitHub Pages)." };
+    return { ok: false, domain: qs.get("domain") || "", error: "Live Hudson Rock OSINT queries require the ASTIC backend server (blocked by browser CORS in offline static snapshots)." };
   }
 
   if (p === "/api/ingest" || p === "/api/demo/seed") {
@@ -2799,7 +2799,7 @@ async function bootstrapApp() {
       const sub = document.querySelector("#app .brand-subtitle");
       const modeLabel = window.ASTIC_SITE_META?.source_mode === "demo" ? "Sample Snapshot" : "Live Feed Snapshot";
       if (sub) {
-        sub.textContent = `GitHub Pages · ${modeLabel}`;
+        sub.textContent = `Static Snapshot · ${modeLabel}`;
         sub.title = `Built at ${window.ASTIC_SITE_META?.generated_at || "unknown"} via GitHub Actions`;
       }
       const ingestBtn = $("btn-ingest");

@@ -24,7 +24,7 @@ def export_static_site(
     max_clusters: int = 150,
     source_mode: str = "live",
 ) -> dict[str, Any]:
-    """Export a self-contained static GitHub Pages bundle of the ASTIC web UI + live JSON snapshots."""
+    """Export a self-contained offline static bundle of the ASTIC web UI + live JSON snapshots."""
     out_dir = Path(out_dir).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
 
