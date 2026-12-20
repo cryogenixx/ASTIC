@@ -28,6 +28,8 @@ concurrency:
 jobs:
   build-intelligence-site:
     runs-on: ubuntu-latest
+    outputs:
+      pages_enabled: ${{ steps.pages.outcome == 'success' }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -109,16 +111,27 @@ jobs:
           path: _site/digests/
           retention-days: 14
 
+      - name: Upload full static test site bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: astic-pages-site
+          path: _site/
+          retention-days: 14
+
       - name: Configure GitHub Pages
+        id: pages
+        continue-on-error: true
         uses: actions/configure-pages@v5
 
       - name: Upload GitHub Pages artifact
+        if: ${{ steps.pages.outcome == 'success' }}
         uses: actions/upload-pages-artifact@v3
         with:
           path: "_site"
 
   deploy-pages:
     needs: build-intelligence-site
+    if: ${{ needs.build-intelligence-site.outputs.pages_enabled == 'true' }}
     runs-on: ubuntu-latest
     environment:
       name: github-pages
