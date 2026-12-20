@@ -22,12 +22,14 @@ from .clustering import rebuild_clusters
 from .config import settings
 from .database import Database
 from .demo_data import seed_demo_data
+from .hunt_cql import generate_cql_hunt_for_cluster
 from .ingestion import ingest_sources, test_feed
 from .misp_export import export_clusters_to_misp, push_clusters_to_misp
 from .models import (
     AlertRuleCreate,
     BriefingRequest,
     CATEGORY_LABELS,
+    IOCCreate,
     SourceCreate,
     SourceUpdate,
 )
@@ -801,6 +803,94 @@ def users_okta_status(ctx: click.Context) -> None:
     click.echo(f"  Redirect URI:   {cfg.redirect_uri or 'Auto (<origin>/api/auth/okta/callback)'}")
     click.echo(f"  Admin Group:    {cfg.admin_group or '—'}")
     click.echo(f"  Trust Okta MFA: {cfg.trust_idp_mfa}")
+
+
+# ---- Expiring IOCs, Adversary Activity & Draft CQL Hunt CLI ----
+
+
+@cli.group("iocs")
+def cmd_iocs() -> None:
+    """Manage short-lived expiring IOCs (abuse.ch ThreatFox, URLhaus, MalwareBazaar, LOLDrivers)."""
+
+
+@cmd_iocs.command("list")
+@click.option("--type", "ioc_type", default=None, type=click.Choice(["sha256", "md5", "sha1", "ip", "domain", "url"]))
+@click.option("--include-expired", is_flag=True, help="Include expired/revoked indicators.")
+@click.option("--limit", default=40, show_default=True, type=int)
+@click.pass_context
+def iocs_list(ctx: click.Context, ioc_type: str | None, include_expired: bool, limit: int) -> None:
+    db = _get_db(ctx)
+    items = db.list_iocs(ioc_type=ioc_type, include_expired=include_expired, limit=limit)
+    if not items:
+        click.echo("No matching IOCs found.")
+        return
+    click.echo(f"{'ID':>4}  {'ST':7}  {'TYPE':6}  {'CONF':4}  {'EXPIRES':10}  {'FAMILY':20}  VALUE")
+    click.echo("-" * 92)
+    for i in items:
+        click.echo(
+            f"{i.id:>4}  {i.status.upper():7}  {i.ioc_type:6}  {i.confidence:>3}%  {i.expires_at[:10]}  {(i.malware_family or '—')[:20]:20}  {i.value[:48]}"
+        )
+
+
+@cmd_iocs.command("add")
+@click.option("--type", "ioc_type", required=True, type=click.Choice(["sha256", "md5", "sha1", "ip", "domain", "url"]))
+@click.option("--value", required=True, help="Indicator value.")
+@click.option("--confidence", default=80, show_default=True, type=int)
+@click.option("--family", default=None, help="Associated malware family or tool.")
+@click.option("--actor", default=None, help="Associated threat actor.")
+@click.option("--ttl", "ttl_days", default=None, type=int, help="Expiry TTL in days (defaults by Pyramid of Pain type).")
+@click.pass_context
+def iocs_add(
+    ctx: click.Context,
+    ioc_type: str,
+    value: str,
+    confidence: int,
+    family: str | None,
+    actor: str | None,
+    ttl_days: int | None,
+) -> None:
+    db = _get_db(ctx)
+    created = db.upsert_ioc(
+        IOCCreate(
+            ioc_type=ioc_type,  # type: ignore[arg-type]
+            value=value,
+            confidence=confidence,
+            malware_family=family,
+            threat_actor=actor,
+            ttl_days=ttl_days,
+        )
+    )
+    click.echo(f"Saved IOC [{created.id}] ({created.ioc_type}) {created.value} — expires {created.expires_at}")
+
+
+@cmd_iocs.command("expire")
+@click.pass_context
+def iocs_expire(ctx: click.Context) -> None:
+    db = _get_db(ctx)
+    count = db.expire_stale_iocs()
+    click.echo(f"Marked {count} stale IOC(s) as expired.")
+
+
+@cli.command("hunt-cql")
+@click.argument("cluster_id", type=int)
+@click.option("--llm", is_flag=True, help="Optionally refine draft CQL using configured ASTIC_LLM_API_KEY.")
+@click.pass_context
+def cmd_hunt_cql(ctx: click.Context, cluster_id: int, llm: bool) -> None:
+    """Generate a draft CrowdStrike LogScale CQL hunt query for a threat cluster."""
+    db = _get_db(ctx)
+    cluster = db.get_cluster(cluster_id)
+    if not cluster:
+        click.echo(f"Error: cluster {cluster_id} not found.", err=True)
+        raise SystemExit(1)
+    hunt = generate_cql_hunt_for_cluster(db, cluster, allow_llm=llm)
+    click.echo(f"# {hunt.title}")
+    click.echo(f"Hypothesis: {hunt.hypothesis}")
+    click.echo(f"Focus: {hunt.pyramid_focus} | Data Sources: {', '.join(hunt.data_sources)}")
+    click.echo("\n--- Behavioral CQL Hunt ---")
+    click.echo(hunt.cql_query)
+    if hunt.ioc_sweep_cql:
+        click.echo("\n--- Short-Lived Active IOC Sweep CQL ---")
+        click.echo(hunt.ioc_sweep_cql)
 
 
 @cli.command("export-site")

@@ -115,7 +115,34 @@ DEFAULT_FEEDS: list[dict[str, Any]] = [
         "poll_interval_minutes": 120,
         "tags": ["huntress", "ransomware", "active-threats"],
     },
-    # Detection Content
+    {
+        "name": "CrowdStrike Adversary Intelligence Blog",
+        "url": "https://www.crowdstrike.com/en-us/blog/feed/",
+        "category": "adversary_campaign",
+        "feed_type": "rss",
+        "trust_weight": 1.5,
+        "poll_interval_minutes": 120,
+        "tags": ["crowdstrike", "apt", "adversary", "ttps"],
+    },
+    {
+        "name": "Cisco Talos Intelligence Blog",
+        "url": "https://blog.talosintelligence.com/rss/",
+        "category": "adversary_campaign",
+        "feed_type": "rss",
+        "trust_weight": 1.45,
+        "poll_interval_minutes": 120,
+        "tags": ["talos", "cisco", "campaigns", "malware"],
+    },
+    {
+        "name": "Ransomware.live Leak-Site Tracker",
+        "url": "https://api.ransomware.live/v2/recentvictims",
+        "category": "adversary_campaign",
+        "feed_type": "ransomware_live_json",
+        "trust_weight": 1.45,
+        "poll_interval_minutes": 60,
+        "tags": ["ransomware", "leak-site", "sector-tracking", "extortion"],
+    },
+    # Detection Content (Sigma, Elastic, Nuclei, YARA)
     {
         "name": "SigmaHQ Detection Rule Releases",
         "url": "https://github.com/SigmaHQ/sigma/releases.atom",
@@ -143,6 +170,24 @@ DEFAULT_FEEDS: list[dict[str, Any]] = [
         "poll_interval_minutes": 180,
         "tags": ["nuclei", "vuln-checks", "detection-rules"],
     },
+    {
+        "name": "YARA-Forge Detection Rule Releases",
+        "url": "https://github.com/YARAHQ/yara-forge/releases.atom",
+        "category": "detection_content",
+        "feed_type": "rss",
+        "trust_weight": 1.35,
+        "poll_interval_minutes": 240,
+        "tags": ["yara", "yara-forge", "detection-rules", "malware"],
+    },
+    {
+        "name": "Neo23x0 Signature-Base (YARA & IOCs)",
+        "url": "https://github.com/Neo23x0/signature-base/commits/master.atom",
+        "category": "detection_content",
+        "feed_type": "rss",
+        "trust_weight": 1.3,
+        "poll_interval_minutes": 240,
+        "tags": ["yara", "thor", "detection-rules", "hunting"],
+    },
     # Supply Chain & OSS Security
     {
         "name": "GitHub Security Blog",
@@ -162,7 +207,7 @@ DEFAULT_FEEDS: list[dict[str, Any]] = [
         "poll_interval_minutes": 180,
         "tags": ["npm", "pypi", "supply-chain"],
     },
-    # Tradecraft & Research
+    # Tradecraft & Reference Lists (RMM, BYOVD, LOLBins, DFIR)
     {
         "name": "The DFIR Report",
         "url": "https://thedfirreport.com/feed/",
@@ -189,6 +234,52 @@ DEFAULT_FEEDS: list[dict[str, Any]] = [
         "trust_weight": 1.3,
         "poll_interval_minutes": 120,
         "tags": ["sans-isc", "malware", "tradecraft"],
+    },
+    {
+        "name": "LOLDrivers Vulnerable BYOVD Drivers",
+        "url": "https://www.loldrivers.io/api/drivers.json",
+        "category": "tradecraft",
+        "feed_type": "loldrivers_json",
+        "trust_weight": 1.45,
+        "poll_interval_minutes": 360,
+        "tags": ["loldrivers", "byovd", "drivers", "tradecraft"],
+    },
+    {
+        "name": "LOLRMM Abused RMM Tools List",
+        "url": "https://lolrmm.io/api/rmm_tools.json",
+        "category": "tradecraft",
+        "feed_type": "lolrmm_json",
+        "trust_weight": 1.35,
+        "poll_interval_minutes": 360,
+        "tags": ["lolrmm", "rmm", "tradecraft", "hunting"],
+    },
+    # Ephemeral IOC Baseline Feeds (abuse.ch — Pyramid of Pain weighted with TTL expiry)
+    {
+        "name": "abuse.ch ThreatFox Recent IOCs",
+        "url": "https://threatfox.abuse.ch/export/json/recent/",
+        "category": "tradecraft",
+        "feed_type": "threatfox_json",
+        "trust_weight": 1.2,
+        "poll_interval_minutes": 60,
+        "tags": ["abuse-ch", "threatfox", "ioc", "c2"],
+    },
+    {
+        "name": "abuse.ch URLhaus Malicious URLs",
+        "url": "https://urlhaus.abuse.ch/downloads/json_recent/",
+        "category": "tradecraft",
+        "feed_type": "urlhaus_json",
+        "trust_weight": 1.1,
+        "poll_interval_minutes": 60,
+        "tags": ["abuse-ch", "urlhaus", "ioc", "urls"],
+    },
+    {
+        "name": "abuse.ch MalwareBazaar Recent Hashes",
+        "url": "https://bazaar.abuse.ch/export/csv/recent/",
+        "category": "tradecraft",
+        "feed_type": "malwarebazaar_csv",
+        "trust_weight": 1.1,
+        "poll_interval_minutes": 120,
+        "tags": ["abuse-ch", "malwarebazaar", "ioc", "hashes"],
     },
     # Cybersecurity News
     {

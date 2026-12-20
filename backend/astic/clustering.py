@@ -164,16 +164,21 @@ def _compute_priority_score(
     }
     score += maturity_points.get(exploit_maturity, 0.0)
 
-    # 4. Non-CVE operational threat signal so active campaigns / supply chain / ransomware surface accurately
+    # 4. Non-CVE operational & Pyramid-of-Pain behavioral signal (TTPs/tools weighted above ephemeral IOCs)
     if max_cvss is None and max_epss is None:
-        if "Ransomware & Extortion" in attack_vectors or "Supply Chain Compromise" in attack_vectors:
-            score += 24.0
+        if (
+            "Ransomware & Extortion" in attack_vectors
+            or "Supply Chain Compromise" in attack_vectors
+            or "BYOVD & LOLBins Abuse" in attack_vectors
+            or "RMM Tool Abuse" in attack_vectors
+        ):
+            score += 26.0
         elif "adversary_campaign" in categories or threat_actors:
-            score += 22.0
+            score += 24.0
         elif "gov_bulletin" in categories or "vendor_advisory" in categories:
             score += 18.0
         elif "detection_content" in categories or "tradecraft" in categories:
-            score += 15.0
+            score += 16.0
         else:
             score += 12.0
 

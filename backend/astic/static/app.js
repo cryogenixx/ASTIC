@@ -88,12 +88,16 @@ function showBanner(message, isError = false) {
 const STATIC_SOURCES_KEY = "astic_pages_sources_v1";
 const STATIC_RULES_KEY = "astic_pages_rules_v1";
 const STATIC_ACKS_KEY = "astic_pages_acked_v1";
+const STATIC_IOCS_KEY = "astic_pages_iocs_v1";
+const STATIC_PROFILE_KEY = "astic_pages_profile_v1";
+const STATIC_EXPOSURES_KEY = "astic_pages_exposures_v1";
 let staticCache = null;
 
 async function ensureStaticData() {
   if (staticCache) return staticCache;
   const bust = `?v=${encodeURIComponent(window.ASTIC_SITE_META?.generated_at || "1")}`;
-  const [meta, stats, clusters, defaultSources, digests, alerts, misp] = await Promise.all([
+  const optJson = (u, fallback) => fetch(u).then((r) => (r.ok ? r.json() : fallback)).catch(() => fallback);
+  const [meta, stats, clusters, defaultSources, digests, alerts, misp, defaultIocs, adversary, hunts] = await Promise.all([
     fetch(`./api-data/meta.json${bust}`).then((r) => r.json()),
     fetch(`./api-data/stats.json${bust}`).then((r) => r.json()),
     fetch(`./api-data/clusters.json${bust}`).then((r) => r.json()),
@@ -101,10 +105,16 @@ async function ensureStaticData() {
     fetch(`./api-data/digests.json${bust}`).then((r) => r.json()),
     fetch(`./api-data/alerts.json${bust}`).then((r) => r.json()),
     fetch(`./api-data/misp.json${bust}`).then((r) => r.json()),
+    optJson(`./api-data/iocs.json${bust}`, []),
+    optJson(`./api-data/adversary.json${bust}`, { profile: { org_domains: [], sectors: [], peer_keywords: [] }, ransomware: [], exposures: [] }),
+    optJson(`./api-data/hunts.json${bust}`, {}),
   ]);
 
   let sources = defaultSources;
   let rules = alerts.rules || [];
+  let iocs = defaultIocs || [];
+  let profile = adversary.profile || { org_domains: ["corp.example"], sectors: ["Technology", "Financial"], peer_keywords: [] };
+  let exposures = adversary.exposures || [];
   let ackedIds = new Set();
   try {
     const savedSrc = localStorage.getItem(STATIC_SOURCES_KEY);
@@ -113,6 +123,12 @@ async function ensureStaticData() {
     if (savedRules) rules = JSON.parse(savedRules);
     const savedAcks = localStorage.getItem(STATIC_ACKS_KEY);
     if (savedAcks) ackedIds = new Set(JSON.parse(savedAcks));
+    const savedIocs = localStorage.getItem(STATIC_IOCS_KEY);
+    if (savedIocs) iocs = JSON.parse(savedIocs);
+    const savedProfile = localStorage.getItem(STATIC_PROFILE_KEY);
+    if (savedProfile) profile = JSON.parse(savedProfile);
+    const savedExposures = localStorage.getItem(STATIC_EXPOSURES_KEY);
+    if (savedExposures) exposures = JSON.parse(savedExposures);
   } catch {
     // ignore storage errors
   }
@@ -131,6 +147,11 @@ async function ensureStaticData() {
     rules,
     events,
     misp,
+    iocs,
+    profile,
+    ransomware: adversary.ransomware || [],
+    exposures,
+    hunts,
   };
   return staticCache;
 }
@@ -142,6 +163,9 @@ function persistStaticSandbox() {
     localStorage.setItem(STATIC_RULES_KEY, JSON.stringify(staticCache.rules));
     const acked = staticCache.events.filter((e) => e.acknowledged).map((e) => e.id);
     localStorage.setItem(STATIC_ACKS_KEY, JSON.stringify(acked));
+    localStorage.setItem(STATIC_IOCS_KEY, JSON.stringify(staticCache.iocs));
+    localStorage.setItem(STATIC_PROFILE_KEY, JSON.stringify(staticCache.profile));
+    localStorage.setItem(STATIC_EXPOSURES_KEY, JSON.stringify(staticCache.exposures));
   } catch {
     // ignore storage errors
   }
@@ -167,14 +191,22 @@ async function staticApiFetch(path, options = {}) {
   }
 
   if (p === "/api/stats") {
+    const nowIso = new Date().toISOString();
     const enabledCount = data.sources.filter((s) => s.enabled).length;
     const unacked = data.events.filter((e) => !e.acknowledged).length;
+    const activeIocs = data.iocs.filter((i) => i.status === "active" && i.expires_at > nowIso).length;
+    const expiredIocs = data.iocs.length - activeIocs;
+    const openExp = data.exposures.filter((e) => e.status !== "resolved").length;
     return {
       ...data.stats,
       total_sources: data.sources.length,
       enabled_sources: enabledCount,
-      unacked_alerts: unacked,
+      unacknowledged_alerts: unacked,
       alert_rules_count: data.rules.length,
+      active_iocs_count: activeIocs,
+      expired_iocs_count: expiredIocs,
+      ransomware_victims_count: data.ransomware.length,
+      open_exposures_count: openExp,
       last_ingest_at: data.meta.generated_at || data.stats.last_ingest_at,
     };
   }
@@ -398,6 +430,147 @@ async function staticApiFetch(path, options = {}) {
     return { added: 0 };
   }
 
+  const huntMatch = p.match(/^\/api\/clusters\/(\d+)\/hunt-cql$/);
+  if (huntMatch) {
+    const cid = huntMatch[1];
+    if (data.hunts && data.hunts[cid]) return data.hunts[cid];
+    const found = data.clusters.find((c) => String(c.id) === cid);
+    return {
+      cluster_id: Number(cid),
+      cluster_title: found?.title || `Cluster #${cid}`,
+      title: `Hunt: ${found?.primary_attack_vector || "Behavioral Triage"}`,
+      hypothesis: found?.summary || "Behavioral CrowdStrike LogScale CQL hunt.",
+      pyramid_focus: "Level 6 — TTPs & Behavioral Detection",
+      data_sources: ["ProcessRollup2", "NetworkConnectIP4", "DnsRequest"],
+      mitre_techniques: found?.mitre_techniques || [],
+      cves: found?.cves || [],
+      active_ioc_count: 0,
+      cql_query: '#event_simpleName=ProcessRollup2 | groupBy([ComputerName, FileName, CommandLine], function=[count()]) | sort(_count, order=desc, limit=50)',
+      ioc_sweep_cql: null,
+      tuning_notes: ["Scope to affected asset groups and correlate with Sigma/YARA detections."],
+      generated_by: "deterministic_template",
+      generated_at: new Date().toISOString(),
+    };
+  }
+
+  if (p === "/api/iocs" && method === "GET") {
+    const nowIso = new Date().toISOString();
+    const includeExp = qs.get("include_expired") === "true";
+    const typeFilter = qs.get("ioc_type") || "";
+    const q = (qs.get("search") || "").trim().toLowerCase();
+    return data.iocs
+      .map((i) => {
+        const isExp = i.status === "expired" || (i.status === "active" && i.expires_at <= nowIso);
+        return { ...i, is_expired: isExp, status: i.status === "revoked" ? "revoked" : isExp ? "expired" : "active" };
+      })
+      .filter((i) => (includeExp || i.status === "active") && (!typeFilter || i.ioc_type === typeFilter) && (!q || [i.value, i.malware_family, i.threat_actor, i.source_name, ...(i.tags || [])].join(" ").toLowerCase().includes(q)));
+  }
+
+  if (p === "/api/iocs" && method === "POST") {
+    const ttlMap = { ip: 7, url: 14, domain: 30, sha256: 30, md5: 30, sha1: 30 };
+    const ttl = Number(body.ttl_days || ttlMap[body.ioc_type] || 14);
+    const now = new Date();
+    const exp = new Date(now.getTime() + ttl * 86400000).toISOString().replace(/\.\d+Z$/, "Z");
+    const nextId = data.iocs.reduce((m, x) => Math.max(m, x.id || 0), 0) + 1;
+    const created = {
+      id: nextId,
+      ioc_type: body.ioc_type,
+      value: body.value,
+      confidence: Number(body.confidence ?? 80),
+      pyramid_level: body.ioc_type === "ip" ? 2 : body.ioc_type === "domain" || body.ioc_type === "url" ? 3 : 1,
+      pyramid_label: body.ioc_type === "ip" ? "IP Addresses (Easy)" : "Indicator",
+      malware_family: body.malware_family || null,
+      threat_actor: body.threat_actor || null,
+      attack_vector: "C2 & Malware Tradecraft",
+      mitre_techniques: [],
+      source_name: "Pages Browser Sandbox",
+      reference_url: null,
+      cluster_id: null,
+      tags: body.tags || [],
+      first_seen_at: now.toISOString().replace(/\.\d+Z$/, "Z"),
+      last_seen_at: now.toISOString().replace(/\.\d+Z$/, "Z"),
+      expires_at: exp,
+      ttl_days: ttl,
+      status: "active",
+      is_expired: false,
+    };
+    data.iocs.unshift(created);
+    persistStaticSandbox();
+    return created;
+  }
+
+  const iocStatusMatch = p.match(/^\/api\/iocs\/(\d+)\/status$/);
+  if (iocStatusMatch && method === "POST") {
+    const id = Number(iocStatusMatch[1]);
+    const st = qs.get("status") || "expired";
+    const item = data.iocs.find((x) => x.id === id);
+    if (item) {
+      item.status = st;
+      item.is_expired = st !== "active";
+      if (st === "active") {
+        item.expires_at = new Date(Date.now() + Math.max(7, item.ttl_days || 14) * 86400000).toISOString().replace(/\.\d+Z$/, "Z");
+      }
+      persistStaticSandbox();
+    }
+    return item || {};
+  }
+
+  const iocDelMatch = p.match(/^\/api\/iocs\/(\d+)$/);
+  if (iocDelMatch && method === "DELETE") {
+    const id = Number(iocDelMatch[1]);
+    const idx = data.iocs.findIndex((x) => x.id === id);
+    if (idx !== -1) {
+      data.iocs.splice(idx, 1);
+      persistStaticSandbox();
+    }
+    return null;
+  }
+
+  if (p === "/api/adversary/profile" && method === "GET") return { ...data.profile };
+  if (p === "/api/adversary/profile" && method === "PUT") {
+    data.profile = { ...data.profile, ...body, updated_at: new Date().toISOString() };
+    persistStaticSandbox();
+    return { ...data.profile };
+  }
+
+  if (p === "/api/adversary/ransomware" && method === "GET") {
+    const profileOnly = qs.get("profile_only") === "true";
+    const q = (qs.get("search") || "").trim().toLowerCase();
+    const sectors = (data.profile.sectors || []).map((s) => s.toLowerCase());
+    const peers = (data.profile.peer_keywords || []).map((k) => k.toLowerCase());
+    const domains = (data.profile.org_domains || []).map((d) => d.toLowerCase());
+    return data.ransomware
+      .map((v) => {
+        const hay = `${v.victim_name} ${v.sector} ${v.description || ""} ${v.website || ""}`.toLowerCase();
+        const sec = (v.sector || "").toLowerCase();
+        const hit = sectors.some((s) => s && (sec.includes(s) || s.includes(sec))) || peers.some((k) => k && hay.includes(k)) || domains.some((d) => d && hay.includes(d));
+        return { ...v, matches_org_profile: hit };
+      })
+      .filter((v) => (!profileOnly || v.matches_org_profile) && (!q || `${v.victim_name} ${v.group_name} ${v.sector} ${v.description || ""}`.toLowerCase().includes(q)));
+  }
+
+  if (p === "/api/adversary/exposures" && method === "GET") return [...data.exposures];
+  if (p === "/api/adversary/exposures" && method === "POST") {
+    const nextId = data.exposures.reduce((m, x) => Math.max(m, x.id || 0), 0) + 1;
+    const created = { id: nextId, status: "open", observed_at: new Date().toISOString().replace(/\.\d+Z$/, "Z"), source_name: "Pages Sandbox", ...body };
+    data.exposures.unshift(created);
+    persistStaticSandbox();
+    return created;
+  }
+  const expStatusMatch = p.match(/^\/api\/adversary\/exposures\/(\d+)\/status$/);
+  if (expStatusMatch && method === "POST") {
+    const id = Number(expStatusMatch[1]);
+    const item = data.exposures.find((x) => x.id === id);
+    if (item) {
+      item.status = qs.get("status") || "resolved";
+      persistStaticSandbox();
+    }
+    return item || {};
+  }
+  if (p === "/api/adversary/exposures/check-domain" && method === "POST") {
+    return { ok: false, domain: qs.get("domain") || "", error: "Live Hudson Rock OSINT queries require the ASTIC backend server (blocked by browser CORS on static GitHub Pages)." };
+  }
+
   if (p === "/api/ingest" || p === "/api/demo/seed") {
     staticCache = null;
     await ensureStaticData();
@@ -499,6 +672,20 @@ function renderStats() {
   const unread = s.unacknowledged_alerts || 0;
   badge.textContent = String(unread);
   badge.classList.toggle("hidden", unread === 0);
+
+  const iocBadge = $("iocs-badge");
+  if (iocBadge) {
+    const activeIocs = s.active_iocs_count || 0;
+    iocBadge.textContent = String(activeIocs);
+    iocBadge.classList.toggle("hidden", activeIocs === 0);
+  }
+
+  const expBadge = $("exposures-badge");
+  if (expBadge) {
+    const openExp = s.open_exposures_count || 0;
+    expBadge.textContent = String(openExp);
+    expBadge.classList.toggle("hidden", openExp === 0);
+  }
 }
 
 function renderSidebarFilters() {
@@ -761,6 +948,8 @@ async function openClusterDrawer(clusterId) {
       ${(cluster.vendors || []).map((v) => `<span class="pill">${escapeHtml(v)}</span>`).join("")}
     </div>
 
+    <div id="drawer-cql-slot"></div>
+
     ${cveSection}
 
     <section>
@@ -771,6 +960,56 @@ async function openClusterDrawer(clusterId) {
 
   $("drawer-backdrop").classList.remove("hidden");
   $("cluster-drawer").classList.remove("hidden");
+}
+
+async function loadClusterCqlHunt(clusterId) {
+  const slot = $("drawer-cql-slot");
+  if (!slot) return;
+  slot.innerHTML = `<div class="cql-hunt-card"><div class="mono-meta">Generating CrowdStrike LogScale CQL hunt package...</div></div>`;
+  try {
+    const hunt = await apiFetch(`/api/clusters/${clusterId}/hunt-cql`);
+    slot.innerHTML = `
+      <section class="cql-hunt-card">
+        <div class="cql-hunt-head">
+          <div>
+            <div class="mono-meta" style="color:var(--accent-text)">${escapeHtml(hunt.pyramid_focus)}</div>
+            <h3 style="margin:3px 0 0;font-size:14.5px">${escapeHtml(hunt.title)}</h3>
+          </div>
+          <button id="btn-copy-cql-main" class="btn btn-primary btn-sm" type="button">Copy CQL</button>
+        </div>
+        <p class="cql-hypothesis">${escapeHtml(hunt.hypothesis)}</p>
+        <div class="entity-row" style="margin-bottom:8px">
+          ${(hunt.data_sources || []).map((ds) => `<span class="pill pill-mitre">${escapeHtml(ds)}</span>`).join("")}
+          ${(hunt.mitre_techniques || []).map((t) => `<span class="pill">${escapeHtml(t)}</span>`).join("")}
+        </div>
+        <pre class="cql-code">${escapeHtml(hunt.cql_query)}</pre>
+        ${
+          hunt.ioc_sweep_cql
+            ? `<div class="cql-subhead">
+                 <span class="mono-meta">Short-Lived Active IOC Sweep (${hunt.active_ioc_count} non-expired IOCs)</span>
+                 <button id="btn-copy-cql-ioc" class="btn btn-secondary btn-sm" type="button">Copy IOC Sweep</button>
+               </div>
+               <pre class="cql-code">${escapeHtml(hunt.ioc_sweep_cql)}</pre>`
+            : ""
+        }
+        ${
+          (hunt.tuning_notes || []).length
+            ? `<ul class="cql-tuning-list">${hunt.tuning_notes.map((n) => `<li>${escapeHtml(n)}</li>`).join("")}</ul>`
+            : ""
+        }
+      </section>
+    `;
+    $("btn-copy-cql-main")?.addEventListener("click", async () => {
+      await navigator.clipboard.writeText(hunt.cql_query);
+      showBanner("Copied behavioral CrowdStrike CQL hunt query to clipboard.");
+    });
+    $("btn-copy-cql-ioc")?.addEventListener("click", async () => {
+      await navigator.clipboard.writeText(hunt.ioc_sweep_cql || "");
+      showBanner("Copied active IOC sweep CQL query to clipboard.");
+    });
+  } catch (err) {
+    slot.innerHTML = `<div class="cql-hunt-card"><div class="mono-meta" style="color:var(--crit)">Failed to generate CQL hunt: ${escapeHtml(err.message)}</div></div>`;
+  }
 }
 
 function closeDrawer() {
@@ -1576,6 +1815,11 @@ function wireEvents() {
     showBanner(`Downloading MISP 2.4+ JSON bundle (${state.digestCadence}).`);
   });
 
+  $("btn-drawer-cql").addEventListener("click", () => {
+    if (!state.selectedClusterId) return;
+    loadClusterCqlHunt(state.selectedClusterId);
+  });
+
   $("btn-drawer-misp").addEventListener("click", () => {
     if (!state.selectedClusterId) return;
     downloadMispUrl(
@@ -1584,6 +1828,26 @@ function wireEvents() {
     );
     showBanner(`Exported cluster #${state.selectedClusterId} as MISP Event JSON.`);
   });
+
+  // ---- Adversary Activity Modal ----
+  $("btn-adversary").addEventListener("click", openAdversaryModal);
+  $("btn-close-adversary").addEventListener("click", () => $("adversary-modal").classList.add("hidden"));
+  document.querySelectorAll(".seg-tab[data-adv-tab]").forEach((btn) => {
+    btn.addEventListener("click", () => switchAdversaryTab(btn.dataset.advTab));
+  });
+  $("org-profile-form").addEventListener("submit", handleSaveOrgProfile);
+  $("ransom-search").addEventListener("input", loadRansomwareVictims);
+  $("ransom-profile-only").addEventListener("change", loadRansomwareVictims);
+  $("exposure-form").addEventListener("submit", handleCreateExposure);
+  $("btn-check-hudsonrock").addEventListener("click", handleHudsonRockCheck);
+
+  // ---- Expiring IOCs Modal ----
+  $("btn-iocs").addEventListener("click", openIocsModal);
+  $("btn-close-iocs").addEventListener("click", () => $("iocs-modal").classList.add("hidden"));
+  $("ioc-form").addEventListener("submit", handleCreateIoc);
+  $("ioc-search").addEventListener("input", loadIocs);
+  $("ioc-type-filter").addEventListener("change", loadIocs);
+  $("ioc-show-expired").addEventListener("change", loadIocs);
 
   $("btn-scheduler-toggle").addEventListener("click", async () => {
     const endpoint = state.scheduler?.running ? "/api/scheduler/stop" : "/api/scheduler/start";
@@ -2184,6 +2448,341 @@ async function loadUsersAdmin() {
   } catch {
     // Non-admin
   }
+}
+
+/* ---- Adversary Activity Center (Ransomware Leaks, IAB/Stealer Watch, Tradecraft Trends) ---- */
+
+function openAdversaryModal() {
+  $("adversary-modal").classList.remove("hidden");
+  loadAdversaryCenter();
+}
+
+function switchAdversaryTab(tab) {
+  document.querySelectorAll(".seg-tab[data-adv-tab]").forEach((b) =>
+    b.classList.toggle("active", b.dataset.advTab === tab)
+  );
+  $("adv-pane-ransomware").classList.toggle("hidden", tab !== "ransomware");
+  $("adv-pane-exposures").classList.toggle("hidden", tab !== "exposures");
+  $("adv-pane-tradecraft").classList.toggle("hidden", tab !== "tradecraft");
+  if (tab === "tradecraft") renderTradecraftTrends();
+}
+
+async function loadAdversaryCenter() {
+  const prof = await apiFetch("/api/adversary/profile");
+  $("prof-domains").value = (prof.org_domains || []).join(", ");
+  $("prof-sectors").value = (prof.sectors || []).join(", ");
+  $("prof-peers").value = (prof.peer_keywords || []).join(", ");
+  await Promise.all([loadRansomwareVictims(), loadExposures()]);
+  renderTradecraftTrends();
+}
+
+async function handleSaveOrgProfile(e) {
+  e.preventDefault();
+  const split = (id) =>
+    $(id)
+      .value.split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+  await apiFetch("/api/adversary/profile", {
+    method: "PUT",
+    body: JSON.stringify({
+      org_domains: split("prof-domains"),
+      sectors: split("prof-sectors"),
+      peer_keywords: split("prof-peers"),
+    }),
+  });
+  await loadRansomwareVictims();
+  showBanner("Saved Org Watch Profile — ransomware sector & peer highlighting updated.");
+}
+
+async function loadRansomwareVictims() {
+  const params = new URLSearchParams();
+  const q = $("ransom-search").value.trim();
+  if (q) params.set("search", q);
+  if ($("ransom-profile-only").checked) params.set("profile_only", "true");
+  const victims = await apiFetch(`/api/adversary/ransomware?${params.toString()}`);
+  $("adv-ransom-count").textContent = String(victims.length);
+  const wrap = $("ransomware-list");
+  if (!victims.length) {
+    wrap.innerHTML = `<div class="muted-text" style="padding:18px;text-align:center">No ransomware leak-site listings match your current sector/peer filter.</div>`;
+    return;
+  }
+  wrap.innerHTML = victims
+    .map(
+      (v) => `
+      <div class="alert-event-card">
+        <div class="alert-event-body">
+          <div class="cluster-kicker">
+            <span class="tier-badge ${v.matches_org_profile ? "critical" : "medium"}">${escapeHtml(v.group_name)}</span>
+            <span class="vector-tag">${escapeHtml(v.sector)}</span>
+            ${v.country ? `<span class="pill">${escapeHtml(v.country)}</span>` : ""}
+            ${v.matches_org_profile ? `<span class="kev-pill">SECTOR / PEER MATCH</span>` : ""}
+            <span class="mono-meta">${relativeTime(v.discovered_at)}</span>
+          </div>
+          <strong>${escapeHtml(v.victim_name)}</strong>
+          ${v.description ? `<div class="muted-text" style="font-size:12.5px">${escapeHtml(v.description)}</div>` : ""}
+        </div>
+        ${
+          v.source_url
+            ? `<div class="alert-event-actions"><a class="btn btn-secondary btn-sm" href="${escapeHtml(v.source_url)}" target="_blank" rel="noopener noreferrer">Source ↗</a></div>`
+            : ""
+        }
+      </div>`
+    )
+    .join("");
+}
+
+async function loadExposures() {
+  const list = await apiFetch("/api/adversary/exposures");
+  const openCount = list.filter((x) => x.status !== "resolved").length;
+  $("adv-exp-count").textContent = String(openCount);
+  const wrap = $("exposures-list");
+  if (!list.length) {
+    wrap.innerHTML = `<div class="muted-text" style="padding:18px;text-align:center">No IAB listings or infostealer domain mentions recorded.</div>`;
+    return;
+  }
+  wrap.innerHTML = list
+    .map(
+      (e) => `
+      <div class="alert-event-card ${e.status === "resolved" ? "acked" : ""}">
+        <div class="alert-event-body">
+          <div class="cluster-kicker">
+            <span class="tier-badge ${escapeHtml(e.severity)}">${e.mention_type === "iab_listing" ? "IAB LISTING" : "INFOSTEALER LOG"}</span>
+            <span class="pill pill-cve">${escapeHtml(e.matched_domain)}</span>
+            ${e.actor_or_stealer ? `<span class="pill pill-actor">${escapeHtml(e.actor_or_stealer)}</span>` : ""}
+            <span class="mono-meta">${e.confidence}% conf · ${relativeTime(e.observed_at)}</span>
+          </div>
+          <strong>${escapeHtml(e.access_type || e.matched_domain)}</strong>
+          <div class="muted-text" style="font-size:12.5px">${escapeHtml(e.summary)}</div>
+        </div>
+        <div class="alert-event-actions">
+          ${
+            e.status !== "resolved"
+              ? `<button class="btn btn-secondary btn-sm" data-exp-status="${e.id}" data-next="investigating" type="button">${e.status === "investigating" ? "Investigating" : "Investigate"}</button>
+                 <button class="btn btn-ghost btn-sm" data-exp-status="${e.id}" data-next="resolved" type="button">Resolve</button>`
+              : `<button class="btn btn-ghost btn-sm" data-exp-status="${e.id}" data-next="open" type="button">Reopen</button>`
+          }
+        </div>
+      </div>`
+    )
+    .join("");
+
+  wrap.querySelectorAll("button[data-exp-status]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      await apiFetch(`/api/adversary/exposures/${btn.dataset.expStatus}/status?status=${btn.dataset.next}`, {
+        method: "POST",
+      });
+      await Promise.all([loadExposures(), loadStats()]);
+    });
+  });
+}
+
+async function handleCreateExposure(e) {
+  e.preventDefault();
+  await apiFetch("/api/adversary/exposures", {
+    method: "POST",
+    body: JSON.stringify({
+      mention_type: $("exp-type").value,
+      matched_domain: $("exp-domain").value.trim(),
+      actor_or_stealer: $("exp-actor").value.trim() || null,
+      severity: $("exp-severity").value,
+      access_type: $("exp-access").value.trim() || null,
+      summary: $("exp-summary").value.trim() || "Manually logged exposure mention.",
+    }),
+  });
+  $("exposure-form").reset();
+  await Promise.all([loadExposures(), loadStats()]);
+  showBanner("Recorded IAB / infostealer exposure mention.");
+}
+
+async function handleHudsonRockCheck() {
+  const domain = $("exp-domain").value.trim() || ($("prof-domains").value.split(",")[0] || "").trim();
+  if (!domain) {
+    showBanner("Enter a domain first (e.g. company.com).", true);
+    return;
+  }
+  const res = await apiFetch(`/api/adversary/exposures/check-domain?domain=${encodeURIComponent(domain)}`, {
+    method: "POST",
+  });
+  if (!res.ok) {
+    showBanner(res.error || "OSINT domain check failed.", true);
+    return;
+  }
+  await Promise.all([loadExposures(), loadStats()]);
+  showBanner(`Hudson Rock OSINT for ${res.domain}: ${res.total} stealer record(s) (${res.employees} employee, ${res.users} user).`);
+}
+
+function renderTradecraftTrends() {
+  const clusters = state.clusters || [];
+  const buckets = {
+    "RMM Tool Abuse": clusters.filter((c) => /rmm|anydesk|screenconnect|atera|rustdesk|meshagent/i.test(`${c.primary_attack_vector} ${c.title} ${c.summary}`)),
+    "BYOVD & LOLDrivers": clusters.filter((c) => /byovd|loldrivers|driver|kernel/i.test(`${c.primary_attack_vector} ${c.title} ${c.summary}`)),
+    "LOLBins & Loaders/Stealers": clusters.filter((c) => /lolbin|clickfix|stealer|lumma|powershell|loader/i.test(`${c.primary_attack_vector} ${c.title} ${c.summary}`)),
+    "Detection Content (Sigma / YARA / Nuclei)": clusters.filter((c) => (c.categories || []).includes("detection_content")),
+  };
+  $("tradecraft-summary-grid").innerHTML = Object.entries(buckets)
+    .map(
+      ([label, items]) => `
+      <div class="trend-card">
+        <div class="mono-meta">${escapeHtml(label)}</div>
+        <div style="font-size:22px;font-weight:700;font-family:var(--font-mono);color:var(--accent-text);margin-top:4px">${items.length}</div>
+        <div class="muted-text" style="font-size:11.5px">active correlated cluster(s)</div>
+      </div>`
+    )
+    .join("");
+
+  const relevant = clusters.filter((c) =>
+    (c.categories || []).some((cat) => ["adversary_campaign", "tradecraft", "detection_content"].includes(cat))
+  );
+  $("tradecraft-clusters-list").innerHTML = relevant.length
+    ? relevant
+        .map(
+          (c) => `
+          <div class="alert-event-card">
+            <div class="alert-event-body">
+              <div class="cluster-kicker">
+                <span class="tier-badge ${escapeHtml(c.severity_tier)}">${escapeHtml(c.severity_tier.toUpperCase())} · ${Math.round(c.priority_score)}</span>
+                <span class="vector-tag">${escapeHtml(c.primary_attack_vector)}</span>
+                ${(c.mitre_techniques || []).slice(0, 3).map((t) => `<span class="pill pill-mitre">${escapeHtml(t)}</span>`).join("")}
+              </div>
+              <strong>${escapeHtml(c.title)}</strong>
+            </div>
+            <div class="alert-event-actions">
+              <button class="btn btn-primary btn-sm" data-open-cql="${c.id}" type="button">Draft CQL</button>
+            </div>
+          </div>`
+        )
+        .join("")
+    : `<div class="muted-text" style="padding:14px">No tradecraft or campaign clusters in the current view.</div>`;
+
+  $("tradecraft-clusters-list").querySelectorAll("button[data-open-cql]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      $("adversary-modal").classList.add("hidden");
+      const cid = Number(btn.dataset.openCql);
+      await openClusterDetail(cid);
+      await loadClusterCqlHunt(cid);
+    });
+  });
+}
+
+/* ---- Expiring IOCs & Pyramid of Pain Modal ---- */
+
+function openIocsModal() {
+  $("iocs-modal").classList.remove("hidden");
+  loadIocs();
+}
+
+function formatExpiryCountdown(expiresAt, isExpired) {
+  if (isExpired) return "EXPIRED";
+  const diffMs = new Date(expiresAt).getTime() - Date.now();
+  const hours = Math.max(0, Math.floor(diffMs / 3600000));
+  if (hours < 24) return `${hours}h left`;
+  return `${Math.ceil(hours / 24)}d left`;
+}
+
+async function loadIocs() {
+  const params = new URLSearchParams();
+  const q = $("ioc-search").value.trim();
+  const t = $("ioc-type-filter").value;
+  if (q) params.set("search", q);
+  if (t) params.set("ioc_type", t);
+  if ($("ioc-show-expired").checked) params.set("include_expired", "true");
+  const iocs = await apiFetch(`/api/iocs?${params.toString()}`);
+
+  const s = state.stats || {};
+  $("ioc-pyramid-bar").innerHTML = `
+    <div class="scheduler-info" style="flex-wrap:wrap;gap:10px">
+      <strong style="color:var(--accent-text)">Pyramid of Pain Policy:</strong>
+      <span class="mono-meta">Active IOCs: <strong>${s.active_iocs_count ?? iocs.filter((i) => !i.is_expired).length}</strong> · Auto-Expired: <strong>${s.expired_iocs_count ?? 0}</strong> · Default TTLs: IP 7d, URL 14d, Domain/Hash 30d, BYOVD Driver 180d</span>
+    </div>
+  `;
+
+  const wrap = $("iocs-table-wrap");
+  if (!iocs.length) {
+    wrap.innerHTML = `<div class="muted-text" style="padding:18px;text-align:center">No IOCs match the current filter. Toggle "Show Expired" or add an indicator.</div>`;
+    return;
+  }
+  wrap.innerHTML = `
+    <table class="sources-table">
+      <thead>
+        <tr>
+          <th>Indicator &amp; Context</th>
+          <th>Type</th>
+          <th>Conf</th>
+          <th>Expiry</th>
+          <th style="text-align:right">Actions</th>
+        </tr>
+      </thead>
+      <tbody>
+        ${iocs
+          .map(
+            (i) => `
+          <tr style="${i.is_expired || i.status !== "active" ? "opacity:0.55" : ""}">
+            <td>
+              <div class="ioc-value-cell" title="${escapeHtml(i.value)}">${escapeHtml(i.value)}</div>
+              <div class="mono-meta">${escapeHtml(i.malware_family || "—")} · ${escapeHtml(i.source_name)}</div>
+            </td>
+            <td><span class="pill pill-cve">${escapeHtml(i.ioc_type.toUpperCase())}</span></td>
+            <td class="mono-meta">${i.confidence}%</td>
+            <td>
+              <span class="tier-badge ${i.is_expired ? "info" : "low"}" style="margin:0">${formatExpiryCountdown(i.expires_at, i.is_expired)}</span>
+              <div class="mono-meta" style="font-size:10.5px">${escapeHtml(i.expires_at.slice(0, 10))}</div>
+            </td>
+            <td>
+              <div class="row-actions">
+                <button class="btn btn-ghost btn-sm" data-ioc-copy="${escapeHtml(i.value)}" type="button">Copy</button>
+                <button class="btn btn-secondary btn-sm" data-ioc-toggle="${i.id}" data-next="${i.status === "active" ? "expired" : "active"}" type="button">${i.status === "active" ? "Expire" : "Renew"}</button>
+                <button class="btn btn-danger btn-sm" data-ioc-del="${i.id}" type="button">Del</button>
+              </div>
+            </td>
+          </tr>`
+          )
+          .join("")}
+      </tbody>
+    </table>
+  `;
+
+  wrap.querySelectorAll("button[data-ioc-copy]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      await navigator.clipboard.writeText(btn.dataset.iocCopy);
+      showBanner("Copied IOC value to clipboard.");
+    });
+  });
+  wrap.querySelectorAll("button[data-ioc-toggle]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      await apiFetch(`/api/iocs/${btn.dataset.iocToggle}/status?status=${btn.dataset.next}`, { method: "POST" });
+      await Promise.all([loadIocs(), loadStats()]);
+    });
+  });
+  wrap.querySelectorAll("button[data-ioc-del]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      await apiFetch(`/api/iocs/${btn.dataset.iocDel}`, { method: "DELETE" });
+      await Promise.all([loadIocs(), loadStats()]);
+    });
+  });
+}
+
+async function handleCreateIoc(e) {
+  e.preventDefault();
+  const ttlRaw = $("ioc-ttl").value.trim();
+  await apiFetch("/api/iocs", {
+    method: "POST",
+    body: JSON.stringify({
+      ioc_type: $("ioc-type").value,
+      value: $("ioc-value").value.trim(),
+      malware_family: $("ioc-family").value.trim() || null,
+      confidence: parseInt($("ioc-confidence").value, 10) || 80,
+      ttl_days: ttlRaw ? parseInt(ttlRaw, 10) : null,
+      tags: $("ioc-tags")
+        .value.split(",")
+        .map((t) => t.trim())
+        .filter(Boolean),
+    }),
+  });
+  $("ioc-form").reset();
+  $("ioc-confidence").value = "85";
+  await Promise.all([loadIocs(), loadStats()]);
+  showBanner("Added contextual expiring IOC.");
 }
 
 async function bootstrapApp() {

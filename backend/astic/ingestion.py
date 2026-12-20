@@ -17,7 +17,22 @@ from .config import settings
 from .database import Database, utc_now_iso
 from .enrichment import enrich_cves
 from .extraction import clean_html, extract_entities
-from .models import FeedTestResponse, IngestResult, IngestSourceResult, SourceOut
+from .intel_feeds import (
+    parse_loldrivers_json,
+    parse_lolrmm_json,
+    parse_malwarebazaar_csv,
+    parse_ransomware_live_json,
+    parse_threatfox_json,
+    parse_urlhaus_json,
+)
+from .models import (
+    FeedTestResponse,
+    IOCCreate,
+    IngestResult,
+    IngestSourceResult,
+    RansomwareVictimCreate,
+    SourceOut,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -216,13 +231,41 @@ def test_feed(url: str, feed_type: str = "rss") -> FeedTestResponse:
             return FeedTestResponse(ok=False, error=f"HTTP {resp.status} while fetching feed")
         if feed_type == "cisa_kev_json":
             title, entries, _ = parse_cisa_kev_json(resp.data, max_items=5)
+            samples = [e["title"] for e in entries[:4]]
+            count = len(entries)
+        elif feed_type == "ransomware_live_json":
+            title, entries, victims = parse_ransomware_live_json(resp.data, max_items=10)
+            samples = [f"[{v.group_name}] {v.victim_name} ({v.sector})" for v in victims[:4]]
+            count = len(victims)
+        elif feed_type == "loldrivers_json":
+            title, entries, _ = parse_loldrivers_json(resp.data, max_items=5)
+            samples = [e["title"] for e in entries[:4]]
+            count = len(entries)
+        elif feed_type == "lolrmm_json":
+            title, entries = parse_lolrmm_json(resp.data, max_items=5)
+            samples = [e["title"] for e in entries[:4]]
+            count = len(entries)
+        elif feed_type == "threatfox_json":
+            title, _, iocs = parse_threatfox_json(resp.data, max_items=10)
+            samples = [f"[{i.ioc_type}] {i.value} ({i.malware_family or 'C2'})" for i in iocs[:4]]
+            count = len(iocs)
+        elif feed_type == "urlhaus_json":
+            title, _, iocs = parse_urlhaus_json(resp.data, max_items=10)
+            samples = [f"[url] {i.value[:70]}" for i in iocs[:4]]
+            count = len(iocs)
+        elif feed_type == "malwarebazaar_csv":
+            title, _, iocs = parse_malwarebazaar_csv(resp.data, max_items=10)
+            samples = [f"[sha256] {i.value[:20]}... ({i.malware_family or 'Malware'})" for i in iocs[:4]]
+            count = len(iocs)
         else:
             title, entries = parse_xml_feed(resp.data, max_items=5)
+            samples = [e["title"] for e in entries[:4]]
+            count = len(entries)
         return FeedTestResponse(
             ok=True,
             title=title,
-            entry_count=len(entries),
-            sample_titles=[e["title"] for e in entries[:4]],
+            entry_count=count,
+            sample_titles=samples,
         )
     except Exception as exc:
         return FeedTestResponse(ok=False, error=str(exc))
@@ -231,18 +274,44 @@ def test_feed(url: str, feed_type: str = "rss") -> FeedTestResponse:
 def _fetch_single_source(
     source: SourceOut,
     pool: urllib3.PoolManager,
-) -> tuple[SourceOut, list[dict[str, str]], dict[str, dict[str, Any]] | None, str | None]:
+) -> tuple[
+    SourceOut,
+    list[dict[str, str]],
+    dict[str, dict[str, Any]] | None,
+    list[IOCCreate],
+    list[RansomwareVictimCreate],
+    str | None,
+]:
     try:
         resp = pool.request("GET", source.url)
         if resp.status >= 400:
-            return source, [], None, f"HTTP {resp.status}"
-        if source.feed_type == "cisa_kev_json":
+            return source, [], None, [], [], f"HTTP {resp.status}"
+        ft = source.feed_type
+        if ft == "cisa_kev_json":
             _, entries, kev_map = parse_cisa_kev_json(resp.data)
-            return source, entries, kev_map, None
+            return source, entries, kev_map, [], [], None
+        if ft == "ransomware_live_json":
+            _, entries, victims = parse_ransomware_live_json(resp.data)
+            return source, entries, None, [], victims, None
+        if ft == "loldrivers_json":
+            _, entries, iocs = parse_loldrivers_json(resp.data)
+            return source, entries, None, iocs, [], None
+        if ft == "lolrmm_json":
+            _, entries = parse_lolrmm_json(resp.data)
+            return source, entries, None, [], [], None
+        if ft == "threatfox_json":
+            _, entries, iocs = parse_threatfox_json(resp.data)
+            return source, entries, None, iocs, [], None
+        if ft == "urlhaus_json":
+            _, entries, iocs = parse_urlhaus_json(resp.data)
+            return source, entries, None, iocs, [], None
+        if ft == "malwarebazaar_csv":
+            _, entries, iocs = parse_malwarebazaar_csv(resp.data)
+            return source, entries, None, iocs, [], None
         _, entries = parse_xml_feed(resp.data)
-        return source, entries, None, None
+        return source, entries, None, [], [], None
     except Exception as exc:
-        return source, [], None, str(exc)
+        return source, [], None, [], [], str(exc)
 
 
 def ingest_sources(
@@ -252,8 +321,9 @@ def ingest_sources(
     enrich: bool = True,
     recluster: bool = True,
 ) -> IngestResult:
-    """Fetch enabled RSS/JSON sources concurrently, extract entities, enrich CVEs, and re-cluster."""
+    """Fetch enabled RSS/JSON/CSV sources concurrently, persist IOCs & victims, enrich CVEs, and re-cluster."""
     started = time.monotonic()
+    db.expire_stale_iocs()
     sources = db.list_sources(enabled_only=source_ids is None)
     if source_ids is not None:
         id_set = set(source_ids)
@@ -271,7 +341,7 @@ def ingest_sources(
     with ThreadPoolExecutor(max_workers=min(settings.max_concurrent_fetches, max(1, len(sources)))) as executor:
         futures = [executor.submit(_fetch_single_source, s, pool) for s in sources]
         for fut in as_completed(futures):
-            src, entries, maybe_kev, err = fut.result()
+            src, entries, maybe_kev, parsed_iocs, parsed_victims, err = fut.result()
             if maybe_kev:
                 kev_catalog = maybe_kev
             if err:
@@ -320,6 +390,11 @@ def ingest_sources(
                 )
                 if is_new:
                     src_new += 1
+
+            for ioc_payload in parsed_iocs:
+                db.upsert_ioc(ioc_payload)
+            for victim_payload in parsed_victims:
+                db.upsert_ransomware_victim(victim_payload)
 
             new_articles_total += src_new
             db.update_source_fetch_status(src.id, status="ok", error=None)

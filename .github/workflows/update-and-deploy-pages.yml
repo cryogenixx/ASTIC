@@ -53,11 +53,12 @@ jobs:
           restore-keys: |
             astic-intel-db-
 
-      - name: Ingest live CTI RSS/KEV feeds and enrich CVEs
+      - name: Ingest live CTI RSS/KEV/IOC/Adversary feeds and enrich CVEs
         if: ${{ inputs.skip_live_ingest != true }}
         continue-on-error: true
         run: |
           mkdir -p data
+          PYTHONPATH=backend python -c "from astic.database import Database; print('Added default feeds:', Database().reset_default_sources())"
           ./astic ingest
           ./astic alerts evaluate
 

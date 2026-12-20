@@ -42,7 +42,9 @@ from .config import settings
 from .database import Database
 from .demo_data import seed_demo_data
 from .extraction import ATTACK_VECTOR_RULES, THREAT_ACTOR_KEYWORDS, VENDOR_KEYWORDS
+from .hunt_cql import generate_cql_hunt_for_cluster
 from .ingestion import ingest_sources, test_feed
+from .intel_feeds import check_hudson_rock_domain
 from .misp_export import export_clusters_to_misp, push_clusters_to_misp
 from .models import (
     AlertEvalResult,
@@ -55,13 +57,22 @@ from .models import (
     BriefingRequest,
     CATEGORY_LABELS,
     ClusterOut,
+    CqlHuntOut,
     CveEnrichment,
     EXPLOIT_MATURITY_LABELS,
+    ExposureMentionCreate,
+    ExposureMentionOut,
     FeedTestRequest,
     FeedTestResponse,
+    IOCCreate,
+    IOCOut,
     IngestResult,
     LoginRequest,
     LoginResponse,
+    OrgWatchProfileOut,
+    OrgWatchProfileUpdate,
+    RansomwareVictimCreate,
+    RansomwareVictimOut,
     MfaDisableRequest,
     MfaLoginVerifyRequest,
     MfaSetupResponse,
@@ -840,7 +851,8 @@ def create_app(
             cluster = db.get_cluster(cluster_id)
             if not cluster:
                 raise HTTPException(status_code=404, detail="Cluster not found")
-            payload = export_clusters_to_misp([cluster], tlp=tlp, single_event=True)
+            iocs_map = {cluster.id: db.list_active_iocs_for_cluster(cluster)}
+            payload = export_clusters_to_misp([cluster], tlp=tlp, single_event=True, iocs_by_cluster=iocs_map)
             filename = f"astic-misp-cluster-{cluster_id}.json"
         else:
             since_iso: str | None = None
@@ -854,7 +866,8 @@ def create_app(
                 sort="priority",
                 limit=100,
             )
-            payload = export_clusters_to_misp(clusters, tlp=tlp, single_event=False)
+            iocs_map = {c.id: db.list_active_iocs_for_cluster(c) for c in clusters}
+            payload = export_clusters_to_misp(clusters, tlp=tlp, single_event=False, iocs_by_cluster=iocs_map)
             filename = f"astic-misp-bundle-{datetime.now(timezone.utc).strftime('%Y-%m-%d')}.json"
 
         headers = {"Content-Disposition": f'attachment; filename="{filename}"'} if download else {}
@@ -1004,6 +1017,151 @@ def create_app(
         user, _ = auth
         count = db.acknowledge_all_alerts(user_id=user.id if user else None)
         return {"acknowledged_count": count}
+
+    # ---- Draft CrowdStrike CQL Hunt Generator ----
+
+    @app.get("/api/clusters/{cluster_id}/hunt-cql", response_model=CqlHuntOut)
+    def get_cluster_hunt_cql(
+        cluster_id: int,
+        use_llm: bool = False,
+        _auth: tuple[UserOut | None, SessionOut | None] = Depends(require_session),
+    ) -> CqlHuntOut:
+        cluster = db.get_cluster(cluster_id)
+        if not cluster:
+            raise HTTPException(status_code=404, detail="Cluster not found")
+        return generate_cql_hunt_for_cluster(db, cluster, allow_llm=use_llm)
+
+    # ---- Expiring IOCs (Pyramid of Pain + TTL) ----
+
+    @app.get("/api/iocs", response_model=list[IOCOut])
+    def list_iocs_endpoint(
+        ioc_type: str | None = None,
+        include_expired: bool = False,
+        min_confidence: int | None = Query(default=None, ge=0, le=100),
+        search: str | None = None,
+        cluster_id: int | None = None,
+        limit: int = Query(default=200, ge=1, le=500),
+        _auth: tuple[UserOut | None, SessionOut | None] = Depends(require_session),
+    ) -> list[IOCOut]:
+        return db.list_iocs(
+            ioc_type=ioc_type,
+            include_expired=include_expired,
+            min_confidence=min_confidence,
+            search=search,
+            cluster_id=cluster_id,
+            limit=limit,
+        )
+
+    @app.post("/api/iocs", response_model=IOCOut, status_code=201)
+    def create_ioc_endpoint(
+        payload: IOCCreate,
+        _auth: tuple[UserOut | None, SessionOut | None] = Depends(require_session),
+    ) -> IOCOut:
+        return db.upsert_ioc(payload)
+
+    @app.post("/api/iocs/{ioc_id}/status", response_model=IOCOut)
+    def update_ioc_status_endpoint(
+        ioc_id: int,
+        status: str = Query(..., pattern="^(active|expired|revoked)$"),
+        _auth: tuple[UserOut | None, SessionOut | None] = Depends(require_session),
+    ) -> IOCOut:
+        updated = db.update_ioc_status(ioc_id, status)
+        if not updated:
+            raise HTTPException(status_code=404, detail="IOC not found")
+        return updated
+
+    @app.delete("/api/iocs/{ioc_id}", status_code=204)
+    def delete_ioc_endpoint(
+        ioc_id: int,
+        _auth: tuple[UserOut | None, SessionOut | None] = Depends(require_session),
+    ) -> None:
+        if not db.delete_ioc(ioc_id):
+            raise HTTPException(status_code=404, detail="IOC not found")
+
+    @app.post("/api/iocs/expire")
+    def expire_iocs_endpoint(
+        _auth: tuple[UserOut | None, SessionOut | None] = Depends(require_session),
+    ) -> dict[str, int]:
+        return {"expired_count": db.expire_stale_iocs()}
+
+    # ---- Adversary Activity: Org Watch Profile, Ransomware Leaks & IAB/Stealer Exposures ----
+
+    @app.get("/api/adversary/profile", response_model=OrgWatchProfileOut)
+    def get_org_profile_endpoint(
+        _auth: tuple[UserOut | None, SessionOut | None] = Depends(require_session),
+    ) -> OrgWatchProfileOut:
+        return db.get_org_watch_profile()
+
+    @app.put("/api/adversary/profile", response_model=OrgWatchProfileOut)
+    def update_org_profile_endpoint(
+        payload: OrgWatchProfileUpdate,
+        _auth: tuple[UserOut | None, SessionOut | None] = Depends(require_session),
+    ) -> OrgWatchProfileOut:
+        return db.update_org_watch_profile(payload)
+
+    @app.get("/api/adversary/ransomware", response_model=list[RansomwareVictimOut])
+    def list_ransomware_victims_endpoint(
+        sector: str | None = None,
+        group_name: str | None = None,
+        profile_only: bool = False,
+        search: str | None = None,
+        limit: int = Query(default=120, ge=1, le=300),
+        _auth: tuple[UserOut | None, SessionOut | None] = Depends(require_session),
+    ) -> list[RansomwareVictimOut]:
+        return db.list_ransomware_victims(
+            sector=sector,
+            group_name=group_name,
+            profile_only=profile_only,
+            search=search,
+            limit=limit,
+        )
+
+    @app.post("/api/adversary/ransomware", response_model=RansomwareVictimOut, status_code=201)
+    def create_ransomware_victim_endpoint(
+        payload: RansomwareVictimCreate,
+        _auth: tuple[UserOut | None, SessionOut | None] = Depends(require_session),
+    ) -> RansomwareVictimOut:
+        return db.upsert_ransomware_victim(payload)
+
+    @app.get("/api/adversary/exposures", response_model=list[ExposureMentionOut])
+    def list_exposures_endpoint(
+        mention_type: str | None = None,
+        status: str | None = None,
+        domain: str | None = None,
+        limit: int = Query(default=100, ge=1, le=300),
+        _auth: tuple[UserOut | None, SessionOut | None] = Depends(require_session),
+    ) -> list[ExposureMentionOut]:
+        return db.list_exposure_mentions(
+            mention_type=mention_type,
+            status=status,
+            domain=domain,
+            limit=limit,
+        )
+
+    @app.post("/api/adversary/exposures", response_model=ExposureMentionOut, status_code=201)
+    def create_exposure_endpoint(
+        payload: ExposureMentionCreate,
+        _auth: tuple[UserOut | None, SessionOut | None] = Depends(require_session),
+    ) -> ExposureMentionOut:
+        return db.create_exposure_mention(payload)
+
+    @app.post("/api/adversary/exposures/{mention_id}/status", response_model=ExposureMentionOut)
+    def update_exposure_status_endpoint(
+        mention_id: int,
+        status: str = Query(..., pattern="^(open|investigating|resolved)$"),
+        _auth: tuple[UserOut | None, SessionOut | None] = Depends(require_session),
+    ) -> ExposureMentionOut:
+        updated = db.update_exposure_status(mention_id, status)
+        if not updated:
+            raise HTTPException(status_code=404, detail="Exposure mention not found")
+        return updated
+
+    @app.post("/api/adversary/exposures/check-domain")
+    def check_domain_exposure_endpoint(
+        domain: str = Query(..., min_length=3, max_length=255),
+        _auth: tuple[UserOut | None, SessionOut | None] = Depends(require_session),
+    ) -> dict[str, Any]:
+        return check_hudson_rock_domain(db, domain)
 
     # ---- Built-in Web UI Static Serving ----
     if STATIC_DIR.exists():

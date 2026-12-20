@@ -152,14 +152,20 @@
         </div>
 
         <div class="topbar-actions">
-          <button id="btn-ingest" class="btn btn-primary" type="button">
-            Refresh Feeds
+          <button id="btn-ingest" class="btn btn-primary" type="button" title="Fetch all enabled RSS/JSON/CSV feeds">
+            Refresh
+          </button>
+          <button id="btn-adversary" class="btn btn-secondary" type="button" title="Ransomware leak-site tracker, IAB/stealer domain watch & RMM/BYOVD tradecraft">
+            Adversary <span id="exposures-badge" class="badge-count hidden">0</span>
+          </button>
+          <button id="btn-iocs" class="btn btn-secondary" type="button" title="Short-lived expiring IOCs (abuse.ch ThreatFox, URLhaus, MalwareBazaar, LOLDrivers)">
+            IOCs <span id="iocs-badge" class="badge-count hidden">0</span>
           </button>
           <button id="btn-alerts" class="btn btn-secondary" type="button">
             Alerts <span id="alerts-badge" class="badge-count hidden">0</span>
           </button>
-          <button id="btn-briefing" class="btn btn-secondary" type="button">
-            Digests &amp; Trends
+          <button id="btn-briefing" class="btn btn-secondary" type="button" title="Daily, 3-Day Trend & Weekly Digests">
+            Digests
           </button>
           <button id="btn-sources" class="btn btn-secondary" type="button">
             Sources
@@ -291,6 +297,9 @@
             <span id="drawer-method" class="mono-meta"></span>
           </div>
           <div class="drawer-header-actions">
+            <button id="btn-drawer-cql" class="btn btn-primary btn-sm" type="button">
+              Draft CQL Hunt
+            </button>
             <button id="btn-drawer-misp" class="btn btn-secondary btn-sm" type="button">
               Export MISP JSON
             </button>
@@ -306,7 +315,7 @@
           <div class="modal-header">
             <div>
               <h2 id="sources-modal-title">Manage Intelligence Sources &amp; Polling</h2>
-              <p class="muted-text">Add, update, test, toggle, or remove RSS/Atom/RDF/CISA-KEV feeds and control background polling.</p>
+              <p class="muted-text">Add, update, test, toggle, or remove RSS/Atom/RDF/CISA-KEV/abuse.ch/LOLDrivers feeds and control background polling.</p>
             </div>
             <button id="btn-close-sources" class="icon-btn" type="button" aria-label="Close sources modal">&times;</button>
           </div>
@@ -363,6 +372,12 @@
                     <select id="src-feed-type">
                       <option value="rss">RSS / Atom / RDF</option>
                       <option value="cisa_kev_json">CISA KEV JSON</option>
+                      <option value="ransomware_live_json">Ransomware.live JSON</option>
+                      <option value="loldrivers_json">LOLDrivers BYOVD JSON</option>
+                      <option value="lolrmm_json">LOLRMM RMM Tools JSON</option>
+                      <option value="threatfox_json">abuse.ch ThreatFox JSON</option>
+                      <option value="urlhaus_json">abuse.ch URLhaus JSON</option>
+                      <option value="malwarebazaar_csv">abuse.ch MalwareBazaar CSV</option>
                     </select>
                   </div>
                 </div>
@@ -763,6 +778,199 @@
             <!-- Tab 4: Users Admin -->
             <div id="sec-pane-users" class="hidden">
               <div id="users-table-wrap" class="sources-table-wrap"></div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Adversary Activity Center Modal (Ransomware Leaks, IAB/Stealer Domain Watch, Tradecraft Trends) -->
+      <div id="adversary-modal" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="adversary-modal-title">
+        <div class="modal modal-wide">
+          <div class="modal-header">
+            <div>
+              <h2 id="adversary-modal-title">Adversary Activity &amp; Exposure Intelligence</h2>
+              <p class="muted-text">Ransomware leak-site sector tracking, IAB &amp; infostealer domain mentions, and RMM / BYOVD / LOLBins tradecraft trends.</p>
+            </div>
+            <button id="btn-close-adversary" class="icon-btn" type="button" aria-label="Close adversary modal">&times;</button>
+          </div>
+
+          <div class="modal-body digest-modal-body">
+            <!-- Org Watch Profile Bar -->
+            <form id="org-profile-form" class="scheduler-bar" style="flex-wrap:wrap;gap:10px">
+              <div style="display:flex;gap:8px;flex:1;flex-wrap:wrap;min-width:260px">
+                <div class="field-group" style="flex:1;min-width:170px">
+                  <label for="prof-domains">Watched Org Domains</label>
+                  <input id="prof-domains" type="text" placeholder="company.com, corp.io" />
+                </div>
+                <div class="field-group" style="flex:1;min-width:190px">
+                  <label for="prof-sectors">Watched Sectors</label>
+                  <input id="prof-sectors" type="text" placeholder="Technology, Financial, Healthcare" />
+                </div>
+                <div class="field-group" style="flex:1;min-width:160px">
+                  <label for="prof-peers">Peer / Industry Keywords</label>
+                  <input id="prof-peers" type="text" placeholder="SaaS, Cloud, Fintech" />
+                </div>
+              </div>
+              <button class="btn btn-primary btn-sm" type="submit" style="align-self:flex-end">Save Watch Profile</button>
+            </form>
+
+            <div class="digest-tabs-bar">
+              <div class="segmented-tabs" role="tablist">
+                <button class="seg-tab active" data-adv-tab="ransomware" type="button">
+                  Ransomware Leak Sites <span id="adv-ransom-count" class="tab-sub">0</span>
+                </button>
+                <button class="seg-tab" data-adv-tab="exposures" type="button">
+                  IAB &amp; Infostealer Watch <span id="adv-exp-count" class="tab-sub">0</span>
+                </button>
+                <button class="seg-tab" data-adv-tab="tradecraft" type="button">
+                  Tradecraft Trends (RMM / BYOVD / LOLBins)
+                </button>
+              </div>
+            </div>
+
+            <!-- Tab 1: Ransomware Leak-Site Tracker -->
+            <div id="adv-pane-ransomware" class="alerts-pane">
+              <div class="sources-list-header" style="margin-bottom:10px">
+                <input id="ransom-search" type="search" placeholder="Filter by victim, group (RansomHub, Akira, Play), or sector..." />
+                <label class="toggle-row" for="ransom-profile-only" style="margin:0;white-space:nowrap;padding:5px 10px">
+                  <span>My Sector / Peers Only</span>
+                  <input id="ransom-profile-only" type="checkbox" />
+                </label>
+              </div>
+              <div id="ransomware-list" class="alert-events-list"></div>
+            </div>
+
+            <!-- Tab 2: IAB & Infostealer Domain-Mention Watch -->
+            <div id="adv-pane-exposures" class="hidden">
+              <div class="sources-layout">
+                <form id="exposure-form" class="source-form">
+                  <h3>Log IAB / Stealer Mention</h3>
+                  <div class="field-group">
+                    <label for="exp-type">Mention Type</label>
+                    <select id="exp-type">
+                      <option value="infostealer_log">Infostealer Log Mention</option>
+                      <option value="iab_listing">Initial Access Broker (IAB) Listing</option>
+                    </select>
+                  </div>
+                  <div class="field-group">
+                    <label for="exp-domain">Matched Domain</label>
+                    <div class="input-with-btn">
+                      <input id="exp-domain" type="text" required placeholder="corp.example" />
+                      <button id="btn-check-hudsonrock" class="btn btn-secondary btn-sm" type="button" title="Run live Hudson Rock Cavalier OSINT stealer check">OSINT Check</button>
+                    </div>
+                  </div>
+                  <div class="form-row-2">
+                    <div class="field-group">
+                      <label for="exp-actor">Stealer / IAB Actor</label>
+                      <input id="exp-actor" type="text" placeholder="Lumma Stealer / UNC-IAB" />
+                    </div>
+                    <div class="field-group">
+                      <label for="exp-severity">Severity</label>
+                      <select id="exp-severity">
+                        <option value="critical">Critical</option>
+                        <option value="high" selected>High</option>
+                        <option value="medium">Medium</option>
+                      </select>
+                    </div>
+                  </div>
+                  <div class="field-group">
+                    <label for="exp-access">Access / Exposure Scope</label>
+                    <input id="exp-access" type="text" placeholder="SSO cookies / VPN domain access" />
+                  </div>
+                  <div class="field-group">
+                    <label for="exp-summary">Context Summary</label>
+                    <input id="exp-summary" type="text" placeholder="Observed credentials or broker post context..." />
+                  </div>
+                  <button class="btn btn-primary" type="submit">Record Exposure</button>
+                </form>
+
+                <div class="sources-list-pane">
+                  <div id="exposures-list" class="alert-events-list"></div>
+                </div>
+              </div>
+            </div>
+
+            <!-- Tab 3: Tradecraft Trends (RMM / BYOVD / LOLBins) -->
+            <div id="adv-pane-tradecraft" class="hidden">
+              <div id="tradecraft-summary-grid" class="digest-analytics-panel" style="margin-bottom:12px"></div>
+              <div id="tradecraft-clusters-list" class="alert-events-list"></div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Expiring IOCs & Pyramid of Pain Modal -->
+      <div id="iocs-modal" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="iocs-modal-title">
+        <div class="modal modal-wide">
+          <div class="modal-header">
+            <div>
+              <h2 id="iocs-modal-title">Expiring IOCs &amp; Pyramid of Pain</h2>
+              <p class="muted-text">Context-rich hashes, IPs, domains, and URLs (abuse.ch ThreatFox, URLhaus, MalwareBazaar &amp; LOLDrivers) with short TTLs. TTPs &amp; behavior stay weighted above ephemeral IOCs.</p>
+            </div>
+            <button id="btn-close-iocs" class="icon-btn" type="button" aria-label="Close IOCs modal">&times;</button>
+          </div>
+
+          <div class="modal-body">
+            <div id="ioc-pyramid-bar" class="scheduler-bar" style="margin-bottom:14px"></div>
+
+            <div class="sources-layout">
+              <form id="ioc-form" class="source-form">
+                <h3>Add Contextual IOC</h3>
+                <div class="form-row-2">
+                  <div class="field-group">
+                    <label for="ioc-type">IOC Type</label>
+                    <select id="ioc-type">
+                      <option value="ip">IP Address (7d TTL)</option>
+                      <option value="url">Malicious URL (14d TTL)</option>
+                      <option value="domain">Domain (30d TTL)</option>
+                      <option value="sha256">SHA256 Hash (30d TTL)</option>
+                      <option value="md5">MD5 Hash (30d TTL)</option>
+                    </select>
+                  </div>
+                  <div class="field-group">
+                    <label for="ioc-ttl">TTL (days)</label>
+                    <input id="ioc-ttl" type="number" min="1" max="365" placeholder="Auto" />
+                  </div>
+                </div>
+                <div class="field-group">
+                  <label for="ioc-value">Indicator Value</label>
+                  <input id="ioc-value" type="text" required placeholder="185.220.101.47 or sha256..." />
+                </div>
+                <div class="form-row-2">
+                  <div class="field-group">
+                    <label for="ioc-family">Malware / Tool</label>
+                    <input id="ioc-family" type="text" placeholder="Lumma Stealer / BYOVD" />
+                  </div>
+                  <div class="field-group">
+                    <label for="ioc-confidence">Confidence (%)</label>
+                    <input id="ioc-confidence" type="number" min="0" max="100" value="85" />
+                  </div>
+                </div>
+                <div class="field-group">
+                  <label for="ioc-tags">Tags (comma-separated)</label>
+                  <input id="ioc-tags" type="text" placeholder="c2, clickfix, cve-2026-21410" />
+                </div>
+                <button class="btn btn-primary" type="submit">Add Expiring IOC</button>
+              </form>
+
+              <div class="sources-list-pane">
+                <div class="sources-list-header" style="margin-bottom:10px">
+                  <input id="ioc-search" type="search" placeholder="Filter by value, malware, actor, or source..." />
+                  <select id="ioc-type-filter" style="width:140px">
+                    <option value="">All Types</option>
+                    <option value="ip">IP</option>
+                    <option value="domain">Domain</option>
+                    <option value="url">URL</option>
+                    <option value="sha256">SHA256</option>
+                    <option value="md5">MD5</option>
+                  </select>
+                  <label class="toggle-row" for="ioc-show-expired" style="margin:0;white-space:nowrap;padding:5px 10px">
+                    <span>Show Expired</span>
+                    <input id="ioc-show-expired" type="checkbox" />
+                  </label>
+                </div>
+                <div id="iocs-table-wrap" class="sources-table-wrap"></div>
+              </div>
             </div>
           </div>
         </div>

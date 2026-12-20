@@ -15,7 +15,16 @@ SourceCategory = Literal[
     "news",
 ]
 
-FeedType = Literal["rss", "cisa_kev_json"]
+FeedType = Literal[
+    "rss",
+    "cisa_kev_json",
+    "ransomware_live_json",
+    "loldrivers_json",
+    "lolrmm_json",
+    "threatfox_json",
+    "urlhaus_json",
+    "malwarebazaar_csv",
+]
 
 ExploitMaturity = Literal[
     "weaponized_kev",
@@ -517,6 +526,145 @@ class OktaTestResponse(BaseModel):
     error: str | None = None
 
 
+# ---- Expiring IOCs, Adversary Activity & Draft CQL Hunt Models ----
+
+IOCType = Literal["sha256", "md5", "sha1", "ip", "domain", "url"]
+IOCStatus = Literal["active", "expired", "revoked"]
+
+# Pyramid of Pain default TTLs (short-lived ephemeral indicators decay fast)
+IOC_DEFAULT_TTL_DAYS: dict[str, int] = {
+    "ip": 7,
+    "url": 14,
+    "sha256": 30,
+    "sha1": 30,
+    "md5": 30,
+    "domain": 30,
+}
+
+IOC_PYRAMID_LEVEL: dict[str, tuple[int, str]] = {
+    "sha256": (1, "Hash Values (Trivial)"),
+    "sha1": (1, "Hash Values (Trivial)"),
+    "md5": (1, "Hash Values (Trivial)"),
+    "ip": (2, "IP Addresses (Easy)"),
+    "domain": (3, "Domain Names (Simple)"),
+    "url": (3, "Network / URL Artifacts (Simple)"),
+}
+
+
+class IOCCreate(BaseModel):
+    ioc_type: IOCType
+    value: str = Field(..., min_length=3, max_length=1024)
+    confidence: int = Field(default=75, ge=0, le=100)
+    malware_family: str | None = None
+    threat_actor: str | None = None
+    attack_vector: str | None = None
+    mitre_techniques: list[str] = Field(default_factory=list)
+    source_name: str = "Manual / Analyst"
+    reference_url: str | None = None
+    cluster_id: int | None = None
+    tags: list[str] = Field(default_factory=list)
+    first_seen_at: str | None = None
+    ttl_days: int | None = Field(default=None, ge=1, le=365)
+    expires_at: str | None = None
+
+
+class IOCOut(BaseModel):
+    id: int
+    ioc_type: IOCType
+    value: str
+    confidence: int
+    pyramid_level: int = 1
+    pyramid_label: str = "Hash Values (Trivial)"
+    malware_family: str | None = None
+    threat_actor: str | None = None
+    attack_vector: str | None = None
+    mitre_techniques: list[str] = Field(default_factory=list)
+    source_name: str
+    reference_url: str | None = None
+    cluster_id: int | None = None
+    tags: list[str] = Field(default_factory=list)
+    first_seen_at: str
+    last_seen_at: str
+    expires_at: str
+    ttl_days: int
+    status: IOCStatus = "active"
+    is_expired: bool = False
+
+
+class RansomwareVictimCreate(BaseModel):
+    victim_name: str = Field(..., min_length=1, max_length=240)
+    group_name: str = Field(..., min_length=1, max_length=120)
+    sector: str = "Unknown"
+    country: str | None = None
+    website: str | None = None
+    post_title: str | None = None
+    discovered_at: str | None = None
+    published_at: str | None = None
+    source_url: str | None = None
+    description: str = ""
+    tags: list[str] = Field(default_factory=list)
+
+
+class RansomwareVictimOut(RansomwareVictimCreate):
+    id: int
+    discovered_at: str
+    matches_org_profile: bool = False
+
+
+ExposureType = Literal["iab_listing", "infostealer_log"]
+ExposureStatus = Literal["open", "investigating", "resolved"]
+
+
+class ExposureMentionCreate(BaseModel):
+    mention_type: ExposureType = "infostealer_log"
+    matched_domain: str = Field(..., min_length=3, max_length=255)
+    source_name: str = "Threat Intel Intake"
+    actor_or_stealer: str | None = None
+    access_type: str | None = None
+    severity: SeverityTier = "high"
+    confidence: int = Field(default=80, ge=0, le=100)
+    summary: str = ""
+    reference_url: str | None = None
+    observed_at: str | None = None
+    tags: list[str] = Field(default_factory=list)
+
+
+class ExposureMentionOut(ExposureMentionCreate):
+    id: int
+    observed_at: str
+    status: ExposureStatus = "open"
+
+
+class OrgWatchProfileOut(BaseModel):
+    org_domains: list[str] = Field(default_factory=list)
+    sectors: list[str] = Field(default_factory=list)
+    peer_keywords: list[str] = Field(default_factory=list)
+    updated_at: str | None = None
+
+
+class OrgWatchProfileUpdate(BaseModel):
+    org_domains: list[str] | None = None
+    sectors: list[str] | None = None
+    peer_keywords: list[str] | None = None
+
+
+class CqlHuntOut(BaseModel):
+    cluster_id: int
+    cluster_title: str
+    title: str
+    hypothesis: str
+    pyramid_focus: str
+    data_sources: list[str] = Field(default_factory=list)
+    mitre_techniques: list[str] = Field(default_factory=list)
+    cves: list[str] = Field(default_factory=list)
+    active_ioc_count: int = 0
+    cql_query: str
+    ioc_sweep_cql: str | None = None
+    tuning_notes: list[str] = Field(default_factory=list)
+    generated_by: Literal["deterministic_template", "llm_refined"] = "deterministic_template"
+    generated_at: str
+
+
 class StatsOut(BaseModel):
     total_sources: int
     enabled_sources: int
@@ -528,6 +676,10 @@ class StatsOut(BaseModel):
     high_clusters: int
     alert_rules_count: int = 0
     unacknowledged_alerts: int = 0
+    active_iocs_count: int = 0
+    expired_iocs_count: int = 0
+    ransomware_victims_count: int = 0
+    open_exposures_count: int = 0
     by_category: dict[str, int] = Field(default_factory=dict)
     by_attack_vector: dict[str, int] = Field(default_factory=dict)
     last_ingest_at: str | None = None

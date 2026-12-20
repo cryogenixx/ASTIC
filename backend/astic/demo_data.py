@@ -6,7 +6,7 @@ from .alerts import evaluate_alert_rules, seed_starter_alert_rules
 from .clustering import rebuild_clusters
 from .database import Database, utc_now_iso
 from .extraction import extract_entities
-from .models import CveEnrichment
+from .models import CveEnrichment, ExposureMentionCreate, IOCCreate, RansomwareVictimCreate
 
 
 def _hours_ago(hours: float) -> str:
@@ -389,6 +389,262 @@ def seed_demo_data(db: Database) -> dict[str, int]:
     clusters_built = rebuild_clusters(db)
     rules_seeded = seed_starter_alert_rules(db)
     eval_res = evaluate_alert_rules(db, notify=False)
+
+    # Seed realistic expiring IOCs (abuse.ch ThreatFox, URLhaus, MalwareBazaar, LOLDrivers)
+    demo_iocs = [
+        IOCCreate(
+            ioc_type="ip",
+            value="185.220.101.47",
+            confidence=95,
+            malware_family="RansomHub",
+            threat_actor="RansomHub",
+            attack_vector="Edge / VPN Appliance Exploit",
+            mitre_techniques=["T1190", "T1071"],
+            source_name="abuse.ch ThreatFox",
+            reference_url="https://threatfox.abuse.ch/",
+            tags=["threatfox", "cve-2026-21410", "c2", "fortinet"],
+            first_seen_at=_hours_ago(4),
+            ttl_days=7,
+        ),
+        IOCCreate(
+            ioc_type="domain",
+            value="cdn-telemetry-sync.top",
+            confidence=90,
+            malware_family="Lumma Stealer",
+            threat_actor="Lumma Stealer",
+            attack_vector="Phishing & Identity / AiTM",
+            mitre_techniques=["T1071.001", "T1059.001"],
+            source_name="abuse.ch ThreatFox",
+            reference_url="https://threatfox.abuse.ch/",
+            tags=["threatfox", "clickfix", "lumma", "c2"],
+            first_seen_at=_hours_ago(8),
+            ttl_days=30,
+        ),
+        IOCCreate(
+            ioc_type="url",
+            value="https://verify-captcha-fix.cfd/assets/update.ps1",
+            confidence=88,
+            malware_family="Lumma Stealer",
+            threat_actor="Lumma Stealer",
+            attack_vector="Phishing & Identity / AiTM",
+            mitre_techniques=["T1204.001", "T1105"],
+            source_name="abuse.ch URLhaus",
+            reference_url="https://urlhaus.abuse.ch/",
+            tags=["urlhaus", "clickfix", "powershell", "lumma"],
+            first_seen_at=_hours_ago(6),
+            ttl_days=14,
+        ),
+        IOCCreate(
+            ioc_type="sha256",
+            value="e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            confidence=92,
+            malware_family="BYOVD:rtcore64.sys",
+            attack_vector="BYOVD & LOLBins Abuse",
+            mitre_techniques=["T1068", "T1562.001"],
+            source_name="LOLDrivers Vulnerable BYOVD Drivers",
+            reference_url="https://www.loldrivers.io/",
+            tags=["loldrivers", "byovd", "edr-killer", "vulnerable-driver"],
+            first_seen_at=_hours_ago(18),
+            ttl_days=180,
+        ),
+        IOCCreate(
+            ioc_type="sha256",
+            value="9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+            confidence=85,
+            malware_family="Ivanti Python Webshell",
+            attack_vector="Edge / VPN Appliance Exploit",
+            mitre_techniques=["T1505.003", "T1190"],
+            source_name="abuse.ch MalwareBazaar",
+            reference_url="https://bazaar.abuse.ch/",
+            tags=["malwarebazaar", "cve-2026-20988", "webshell", "ivanti"],
+            first_seen_at=_hours_ago(11),
+            ttl_days=30,
+        ),
+        IOCCreate(
+            ioc_type="ip",
+            value="91.215.85.142",
+            confidence=85,
+            malware_family="Salt Typhoon Edge Relay",
+            threat_actor="Salt Typhoon",
+            attack_vector="Edge / VPN Appliance Exploit",
+            mitre_techniques=["T1090", "T1190"],
+            source_name="abuse.ch ThreatFox",
+            reference_url="https://threatfox.abuse.ch/",
+            tags=["threatfox", "cve-2026-19804", "salt-typhoon", "cisco"],
+            first_seen_at=_hours_ago(14),
+            ttl_days=7,
+        ),
+        IOCCreate(
+            ioc_type="domain",
+            value="pypi-telemetry-metrics.xyz",
+            confidence=80,
+            malware_family="CI/CD Secret Stealer",
+            attack_vector="Supply Chain Compromise",
+            mitre_techniques=["T1195.002", "T1041"],
+            source_name="abuse.ch ThreatFox",
+            reference_url="https://threatfox.abuse.ch/",
+            tags=["threatfox", "supply-chain", "npm", "pypi"],
+            first_seen_at=_hours_ago(10),
+            ttl_days=30,
+        ),
+        IOCCreate(
+            ioc_type="sha256",
+            value="4b227777d4dd1fc61c6f884f48641d02b4d121d3fd328cb08b5531fcacdabf8a",
+            confidence=82,
+            malware_family="Lumma Stealer",
+            threat_actor="Lumma Stealer",
+            attack_vector="Phishing & Identity / AiTM",
+            mitre_techniques=["T1555", "T1059.001"],
+            source_name="abuse.ch MalwareBazaar",
+            reference_url="https://bazaar.abuse.ch/",
+            tags=["malwarebazaar", "lumma", "infostealer"],
+            first_seen_at=_hours_ago(9),
+            ttl_days=30,
+        ),
+        # Intentionally expired short-lived IOCs to demonstrate Pyramid of Pain TTL auto-expiry
+        IOCCreate(
+            ioc_type="ip",
+            value="45.141.87.19",
+            confidence=70,
+            malware_family="Legacy Scanner Relay",
+            attack_vector="C2 & Malware Tradecraft",
+            source_name="abuse.ch ThreatFox",
+            reference_url="https://threatfox.abuse.ch/",
+            tags=["threatfox", "expired-demo", "ephemeral-ip"],
+            first_seen_at=_hours_ago(24 * 12),
+            ttl_days=7,
+        ),
+        IOCCreate(
+            ioc_type="url",
+            value="http://old-drop-node.biz/stage1.bin",
+            confidence=60,
+            malware_family="Legacy Loader",
+            attack_vector="C2 & Malware Tradecraft",
+            source_name="abuse.ch URLhaus",
+            reference_url="https://urlhaus.abuse.ch/",
+            tags=["urlhaus", "expired-demo"],
+            first_seen_at=_hours_ago(24 * 20),
+            ttl_days=14,
+        ),
+    ]
+    for ioc in demo_iocs:
+        db.upsert_ioc(ioc)
+
+    # Seed realistic Ransomware Leak-Site Victims across sectors
+    demo_victims = [
+        RansomwareVictimCreate(
+            victim_name="Meridian Cloud FinTech Corp",
+            group_name="RansomHub",
+            sector="Financial",
+            country="US",
+            website="meridianfintech.example",
+            discovered_at=_hours_ago(5),
+            source_url="https://www.ransomware.live/",
+            description="Claimed 420 GB exfiltration following FortiOS SSL-VPN compromise; extortion countdown active.",
+            tags=["ransomhub", "financial", "fortios"],
+        ),
+        RansomwareVictimCreate(
+            victim_name="NorthStar Telecom Fiber Networks",
+            group_name="Akira",
+            sector="Telecommunications",
+            country="US",
+            website="northstartelecom.example",
+            discovered_at=_hours_ago(11),
+            source_url="https://www.ransomware.live/",
+            description="Network operations and customer billing archives listed after edge VPN credential compromise.",
+            tags=["akira", "telecom", "vpn"],
+        ),
+        RansomwareVictimCreate(
+            victim_name="Helios Enterprise SaaS Holdings",
+            group_name="Play",
+            sector="Technology",
+            country="GB",
+            website="heliossaas.example",
+            discovered_at=_hours_ago(19),
+            source_url="https://www.ransomware.live/",
+            description="SaaS provider listed after RMM tool (AnyDesk/ScreenConnect) lateral movement and BYOVD EDR tamper.",
+            tags=["play", "technology", "saas", "rmm"],
+        ),
+        RansomwareVictimCreate(
+            victim_name="Cascadia Regional Medical Center",
+            group_name="RansomHub",
+            sector="Healthcare",
+            country="US",
+            website="cascadiamed.example",
+            discovered_at=_hours_ago(27),
+            source_url="https://www.ransomware.live/",
+            description="Healthcare network listed with 180 GB patient/administrative dataset claimed.",
+            tags=["ransomhub", "healthcare"],
+        ),
+        RansomwareVictimCreate(
+            victim_name="Vanguard Precision Robotics GmbH",
+            group_name="Black Basta",
+            sector="Manufacturing",
+            country="DE",
+            website="vanguardrobotics.example",
+            discovered_at=_hours_ago(36),
+            source_url="https://www.ransomware.live/",
+            description="Industrial manufacturing CAD and ERP files claimed after email bombing + Teams vishing.",
+            tags=["blackbasta", "manufacturing"],
+        ),
+        RansomwareVictimCreate(
+            victim_name="ClearWater Regional Bank",
+            group_name="Cl0p",
+            sector="Financial",
+            country="CA",
+            website="clearwaterbank.example",
+            discovered_at=_hours_ago(48),
+            source_url="https://www.ransomware.live/",
+            description="Listed in wave targeting internet-facing managed file transfer and edge appliances.",
+            tags=["cl0p", "financial", "mft"],
+        ),
+    ]
+    for victim in demo_victims:
+        db.upsert_ransomware_victim(victim)
+
+    # Seed sample IAB & Infostealer Domain-Mention Exposures (idempotent when table is empty)
+    if not db.list_exposure_mentions(limit=5):
+        demo_exposures = [
+            ExposureMentionCreate(
+                mention_type="infostealer_log",
+                matched_domain="corp.example",
+                source_name="Stealer Log Monitor (Sample)",
+                actor_or_stealer="Lumma Stealer",
+                access_type="3 corporate SSO & VPN session cookies",
+                severity="critical",
+                confidence=90,
+                summary="Infostealer telemetry detected 3 compromised employee browser profiles containing active cookies for sso.corp.example and vpn.corp.example (ClickFix lure vector).",
+                observed_at=_hours_ago(3),
+                tags=["lumma", "sso-cookies", "corp.example"],
+            ),
+            ExposureMentionCreate(
+                mention_type="iab_listing",
+                matched_domain="corp.example",
+                source_name="IAB Dark-Forum Intake (Sample)",
+                actor_or_stealer="Initial Access Broker (UNC-IAB-412)",
+                access_type="Citrix / FortiVPN Domain User Access ($3,500 asking)",
+                severity="critical",
+                confidence=82,
+                summary="Underground forum post advertising corporate VPN access to a North American Technology/Financial firm matching corp.example revenue & tech stack profile.",
+                observed_at=_hours_ago(14),
+                tags=["iab", "vpn-access", "corp.example"],
+            ),
+            ExposureMentionCreate(
+                mention_type="infostealer_log",
+                matched_domain="dev.corp.example",
+                source_name="Hudson Rock / Stealer Intake (Sample)",
+                actor_or_stealer="RedLine / Vidar",
+                access_type="1 contractor developer workstation log",
+                severity="high",
+                confidence=78,
+                summary="Contractor machine infected via typosquatted npm package exposed GitHub and staging portal credentials for dev.corp.example.",
+                observed_at=_hours_ago(32),
+                tags=["infostealer", "contractor", "dev.corp.example"],
+            ),
+        ]
+        for exp in demo_exposures:
+            db.create_exposure_mention(exp)
+
     db.set_meta("last_ingest_at", utc_now_iso())
     return {
         "articles_seeded": inserted,
@@ -396,4 +652,6 @@ def seed_demo_data(db: Database) -> dict[str, int]:
         "clusters_built": clusters_built,
         "alert_rules_seeded": rules_seeded,
         "alerts_triggered": eval_res.new_alerts,
+        "iocs_seeded": len(demo_iocs),
+        "victims_seeded": len(demo_victims),
     }

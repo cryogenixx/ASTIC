@@ -9,6 +9,7 @@ from .alerts import evaluate_alert_rules
 from .briefing import generate_briefing
 from .database import Database, utc_now_iso
 from .demo_data import seed_demo_data
+from .hunt_cql import generate_cql_hunt_for_cluster
 from .misp_export import export_clusters_to_misp
 from .models import BriefingRequest
 
@@ -35,13 +36,18 @@ def export_static_site(
         clusters = db.list_clusters(sort="priority", limit=max_clusters)
         effective_mode = "demo"
 
-    # Evaluate watchlist rules so the alert inbox is always up to date
+    # Evaluate watchlist rules & expire stale IOCs
     evaluate_alert_rules(db, notify=False)
+    db.expire_stale_iocs()
 
     stats = db.get_stats()
     sources = db.list_sources()
     alert_rules = db.list_alert_rules()
     alert_events = db.list_alert_events(limit=100)
+    all_iocs = db.list_iocs(include_expired=True, limit=300)
+    org_profile = db.get_org_watch_profile()
+    ransomware_victims = db.list_ransomware_victims(limit=120)
+    exposures = db.list_exposure_mentions(limit=100)
 
     digests: dict[str, Any] = {}
     for cadence in ("daily", "trend_3d", "weekly"):
@@ -51,10 +57,23 @@ def export_static_site(
         )
         digests[cadence] = b.model_dump()
 
+    iocs_by_cluster = {c.id: db.list_active_iocs_for_cluster(c) for c in clusters[:60]}
     misp_by_cluster: dict[str, Any] = {}
+    hunts_by_cluster: dict[str, Any] = {}
     for c in clusters[:60]:
-        misp_by_cluster[str(c.id)] = export_clusters_to_misp([c], tlp="tlp:clear", single_event=True)
-    misp_bundle = export_clusters_to_misp(clusters[:50], tlp="tlp:clear", single_event=False)
+        misp_by_cluster[str(c.id)] = export_clusters_to_misp(
+            [c],
+            tlp="tlp:clear",
+            single_event=True,
+            iocs_by_cluster=iocs_by_cluster,
+        )
+        hunts_by_cluster[str(c.id)] = generate_cql_hunt_for_cluster(db, c, allow_llm=False).model_dump()
+    misp_bundle = export_clusters_to_misp(
+        clusters[:50],
+        tlp="tlp:clear",
+        single_event=False,
+        iocs_by_cluster=iocs_by_cluster,
+    )
 
     generated_at = utc_now_iso()
     meta = {
@@ -63,6 +82,8 @@ def export_static_site(
         "cluster_count": len(clusters),
         "source_count": len(sources),
         "alert_count": len(alert_events),
+        "active_ioc_count": stats.active_iocs_count,
+        "ransomware_count": len(ransomware_victims),
     }
 
     # 1. Copy static assets (CSS, JS, logo, favicon)
@@ -117,6 +138,22 @@ def export_static_site(
         json.dumps({"by_cluster": misp_by_cluster, "bundle": misp_bundle}, indent=2),
         encoding="utf-8",
     )
+    (api_dir / "iocs.json").write_text(
+        json.dumps([i.model_dump() for i in all_iocs], indent=2),
+        encoding="utf-8",
+    )
+    (api_dir / "adversary.json").write_text(
+        json.dumps(
+            {
+                "profile": org_profile.model_dump(),
+                "ransomware": [v.model_dump() for v in ransomware_victims],
+                "exposures": [e.model_dump() for e in exposures],
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    (api_dir / "hunts.json").write_text(json.dumps(hunts_by_cluster, indent=2), encoding="utf-8")
 
     # 4. Write direct downloadable Markdown / HTML / MISP files
     digests_dir = out_dir / "digests"

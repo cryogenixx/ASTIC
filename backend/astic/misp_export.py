@@ -145,11 +145,22 @@ def _build_vulnerability_object(cluster: ClusterOut, cve_id: str, detail: CveEnr
     }
 
 
+IOC_TO_MISP_TYPE: dict[str, tuple[str, str]] = {
+    "sha256": ("Payload delivery", "sha256"),
+    "sha1": ("Payload delivery", "sha1"),
+    "md5": ("Payload delivery", "md5"),
+    "ip": ("Network activity", "ip-dst"),
+    "domain": ("Network activity", "domain"),
+    "url": ("Network activity", "url"),
+}
+
+
 def cluster_to_misp_event(
     cluster: ClusterOut,
     *,
     tlp: str = "tlp:clear",
     org_name: str = "ASTIC",
+    active_iocs: list[Any] | None = None,
 ) -> dict[str, Any]:
     """Convert a ASTIC cluster into a MISP 2.4+ Core Format Event object."""
     event_uuid = _det_uuid(f"event:{cluster.cluster_key}")
@@ -206,6 +217,25 @@ def cluster_to_misp_event(
             }
         )
 
+    for ioc in (active_iocs or []):
+        if getattr(ioc, "is_expired", False) or getattr(ioc, "status", "active") != "active":
+            continue
+        misp_cat, misp_type = IOC_TO_MISP_TYPE.get(ioc.ioc_type, ("External analysis", "text"))
+        attributes.append(
+            {
+                "uuid": _det_uuid(f"attr:ioc:{cluster.cluster_key}:{ioc.ioc_type}:{ioc.value}"),
+                "category": misp_cat,
+                "type": misp_type,
+                "value": ioc.value,
+                "to_ids": bool(ioc.confidence >= 70),
+                "timestamp": _iso_to_unix(ioc.first_seen_at),
+                "comment": (
+                    f"[{ioc.source_name}] {ioc.malware_family or ioc.ioc_type} | "
+                    f"Confidence {ioc.confidence}% | Expires {ioc.expires_at}"
+                ),
+            }
+        )
+
     # Vulnerability Objects per CVE
     detail_map = {d.cve_id: d for d in cluster.cve_details}
     objects = [
@@ -240,11 +270,16 @@ def export_clusters_to_misp(
     *,
     tlp: str = "tlp:clear",
     single_event: bool = False,
+    iocs_by_cluster: dict[int, list[Any]] | None = None,
 ) -> dict[str, Any]:
     """Export one cluster (single MISP Event) or a collection of clusters (MISP feed/bundle)."""
     if single_event and len(clusters) == 1:
-        return cluster_to_misp_event(clusters[0], tlp=tlp)
-    events = [cluster_to_misp_event(c, tlp=tlp) for c in clusters]
+        c = clusters[0]
+        return cluster_to_misp_event(c, tlp=tlp, active_iocs=(iocs_by_cluster or {}).get(c.id))
+    events = [
+        cluster_to_misp_event(c, tlp=tlp, active_iocs=(iocs_by_cluster or {}).get(c.id))
+        for c in clusters
+    ]
     return {
         "generator": "ASTIC MISP Exporter",
         "generated_at": datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z"),

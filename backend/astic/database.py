@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 import sqlite3
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterator
 
@@ -17,6 +17,16 @@ from .models import (
     ArticleOut,
     ClusterOut,
     CveEnrichment,
+    ExposureMentionCreate,
+    ExposureMentionOut,
+    IOCCreate,
+    IOCOut,
+    IOC_DEFAULT_TTL_DAYS,
+    IOC_PYRAMID_LEVEL,
+    OrgWatchProfileOut,
+    OrgWatchProfileUpdate,
+    RansomwareVictimCreate,
+    RansomwareVictimOut,
     SessionOut,
     SourceCreate,
     SourceOut,
@@ -217,6 +227,60 @@ CREATE TABLE IF NOT EXISTS alert_events (
     FOREIGN KEY(cluster_id) REFERENCES clusters(id) ON DELETE SET NULL
 );
 
+CREATE TABLE IF NOT EXISTS iocs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ioc_type TEXT NOT NULL,
+    value TEXT NOT NULL,
+    confidence INTEGER NOT NULL DEFAULT 75,
+    malware_family TEXT,
+    threat_actor TEXT,
+    attack_vector TEXT,
+    mitre_techniques_json TEXT NOT NULL DEFAULT '[]',
+    source_name TEXT NOT NULL DEFAULT 'Manual / Analyst',
+    reference_url TEXT,
+    cluster_id INTEGER,
+    tags_json TEXT NOT NULL DEFAULT '[]',
+    first_seen_at TEXT NOT NULL,
+    last_seen_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    ttl_days INTEGER NOT NULL DEFAULT 14,
+    status TEXT NOT NULL DEFAULT 'active',
+    UNIQUE(ioc_type, value),
+    FOREIGN KEY(cluster_id) REFERENCES clusters(id) ON DELETE SET NULL
+);
+
+CREATE TABLE IF NOT EXISTS ransomware_victims (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    victim_name TEXT NOT NULL,
+    group_name TEXT NOT NULL,
+    sector TEXT NOT NULL DEFAULT 'Unknown',
+    country TEXT,
+    website TEXT,
+    post_title TEXT,
+    discovered_at TEXT NOT NULL,
+    published_at TEXT,
+    source_url TEXT,
+    description TEXT NOT NULL DEFAULT '',
+    tags_json TEXT NOT NULL DEFAULT '[]',
+    UNIQUE(group_name, victim_name)
+);
+
+CREATE TABLE IF NOT EXISTS exposure_mentions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    mention_type TEXT NOT NULL DEFAULT 'infostealer_log',
+    matched_domain TEXT NOT NULL,
+    source_name TEXT NOT NULL DEFAULT 'Threat Intel Intake',
+    actor_or_stealer TEXT,
+    access_type TEXT,
+    severity TEXT NOT NULL DEFAULT 'high',
+    confidence INTEGER NOT NULL DEFAULT 80,
+    summary TEXT NOT NULL DEFAULT '',
+    reference_url TEXT,
+    observed_at TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'open',
+    tags_json TEXT NOT NULL DEFAULT '[]'
+);
+
 CREATE TABLE IF NOT EXISTS metadata (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
@@ -228,6 +292,10 @@ CREATE INDEX IF NOT EXISTS idx_articles_source ON articles(source_id);
 CREATE INDEX IF NOT EXISTS idx_clusters_priority ON clusters(priority_score DESC, last_seen DESC);
 CREATE INDEX IF NOT EXISTS idx_alert_events_created ON alert_events(acknowledged ASC, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_sessions_user ON user_sessions(user_id, revoked, expires_at);
+CREATE INDEX IF NOT EXISTS idx_iocs_active ON iocs(status, expires_at DESC, confidence DESC);
+CREATE INDEX IF NOT EXISTS idx_iocs_cluster ON iocs(cluster_id);
+CREATE INDEX IF NOT EXISTS idx_ransomware_discovered ON ransomware_victims(discovered_at DESC);
+CREATE INDEX IF NOT EXISTS idx_exposures_observed ON exposure_mentions(status, observed_at DESC);
 """
 
 
@@ -1501,7 +1569,482 @@ class Database:
             conn.execute("UPDATE oauth_states SET used = 1 WHERE state_hash = ?", (state_hash,))
             return dict(row)
 
+    # ---- Org Watch Profile (Monitored Domains, Sectors & Peer Keywords) ----
+
+    def get_org_watch_profile(self) -> OrgWatchProfileOut:
+        raw = self.get_meta("org_watch_profile")
+        if not raw:
+            return OrgWatchProfileOut(
+                org_domains=["corp.example"],
+                sectors=["Technology", "Financial", "Telecommunications"],
+                peer_keywords=["SaaS", "Cloud", "Fintech"],
+                updated_at=None,
+            )
+        try:
+            parsed = json.loads(raw)
+        except Exception:
+            parsed = {}
+        return OrgWatchProfileOut(
+            org_domains=[str(d).strip().lower() for d in parsed.get("org_domains", []) if str(d).strip()],
+            sectors=[str(s).strip() for s in parsed.get("sectors", []) if str(s).strip()],
+            peer_keywords=[str(k).strip() for k in parsed.get("peer_keywords", []) if str(k).strip()],
+            updated_at=parsed.get("updated_at"),
+        )
+
+    def update_org_watch_profile(self, payload: OrgWatchProfileUpdate) -> OrgWatchProfileOut:
+        curr = self.get_org_watch_profile()
+        now = utc_now_iso()
+        updated = OrgWatchProfileOut(
+            org_domains=(
+                [d.strip().lower() for d in payload.org_domains if d.strip()]
+                if payload.org_domains is not None
+                else curr.org_domains
+            ),
+            sectors=(
+                [s.strip() for s in payload.sectors if s.strip()]
+                if payload.sectors is not None
+                else curr.sectors
+            ),
+            peer_keywords=(
+                [k.strip() for k in payload.peer_keywords if k.strip()]
+                if payload.peer_keywords is not None
+                else curr.peer_keywords
+            ),
+            updated_at=now,
+        )
+        self.set_meta("org_watch_profile", json.dumps(updated.model_dump()))
+        return updated
+
+    # ---- Expiring IOCs (Pyramid of Pain + TTL) ----
+
+    @staticmethod
+    def _row_to_ioc(row: sqlite3.Row, now_iso: str) -> IOCOut:
+        ioc_type = row["ioc_type"]
+        level, label = IOC_PYRAMID_LEVEL.get(ioc_type, (1, "Indicator"))
+        raw_status = row["status"]
+        expires_at = row["expires_at"]
+        is_expired = raw_status == "expired" or (raw_status == "active" and expires_at <= now_iso)
+        eff_status = "revoked" if raw_status == "revoked" else ("expired" if is_expired else "active")
+        return IOCOut(
+            id=row["id"],
+            ioc_type=ioc_type,
+            value=row["value"],
+            confidence=row["confidence"],
+            pyramid_level=level,
+            pyramid_label=label,
+            malware_family=row["malware_family"],
+            threat_actor=row["threat_actor"],
+            attack_vector=row["attack_vector"],
+            mitre_techniques=json.loads(row["mitre_techniques_json"] or "[]"),
+            source_name=row["source_name"],
+            reference_url=row["reference_url"],
+            cluster_id=row["cluster_id"],
+            tags=json.loads(row["tags_json"] or "[]"),
+            first_seen_at=row["first_seen_at"],
+            last_seen_at=row["last_seen_at"],
+            expires_at=expires_at,
+            ttl_days=row["ttl_days"],
+            status=eff_status,  # type: ignore[arg-type]
+            is_expired=is_expired,
+        )
+
+    def upsert_ioc(self, payload: IOCCreate) -> IOCOut:
+        now_dt = datetime.now(timezone.utc).replace(microsecond=0)
+        now_iso = now_dt.isoformat().replace("+00:00", "Z")
+        norm_val = payload.value.strip()
+        if payload.ioc_type in ("sha256", "md5", "sha1", "domain"):
+            norm_val = norm_val.lower()
+        ttl = payload.ttl_days if payload.ttl_days is not None else IOC_DEFAULT_TTL_DAYS.get(payload.ioc_type, 14)
+        first_seen = payload.first_seen_at or now_iso
+        if payload.expires_at:
+            expires_at = payload.expires_at
+        else:
+            try:
+                base_dt = datetime.fromisoformat(first_seen.replace("Z", "+00:00"))
+            except Exception:
+                base_dt = now_dt
+            expires_at = (base_dt + timedelta(days=ttl)).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+        status = "expired" if expires_at <= now_iso else "active"
+
+        with self.connect() as conn:
+            existing = conn.execute(
+                "SELECT * FROM iocs WHERE ioc_type = ? AND value = ?",
+                (payload.ioc_type, norm_val),
+            ).fetchone()
+            if existing:
+                merged_tags = sorted(set(json.loads(existing["tags_json"] or "[]")) | set(payload.tags))
+                merged_mitre = sorted(
+                    set(json.loads(existing["mitre_techniques_json"] or "[]")) | set(payload.mitre_techniques)
+                )
+                new_conf = max(existing["confidence"], payload.confidence)
+                new_exp = max(existing["expires_at"], expires_at)
+                new_status = existing["status"]
+                if new_status != "revoked":
+                    new_status = "expired" if new_exp <= now_iso else "active"
+                conn.execute(
+                    """
+                    UPDATE iocs SET
+                        confidence = ?,
+                        malware_family = COALESCE(?, malware_family),
+                        threat_actor = COALESCE(?, threat_actor),
+                        attack_vector = COALESCE(?, attack_vector),
+                        mitre_techniques_json = ?,
+                        reference_url = COALESCE(?, reference_url),
+                        cluster_id = COALESCE(?, cluster_id),
+                        tags_json = ?,
+                        last_seen_at = ?,
+                        expires_at = ?,
+                        ttl_days = ?,
+                        status = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        new_conf,
+                        payload.malware_family,
+                        payload.threat_actor,
+                        payload.attack_vector,
+                        json.dumps(merged_mitre),
+                        payload.reference_url,
+                        payload.cluster_id,
+                        json.dumps(merged_tags),
+                        now_iso,
+                        new_exp,
+                        ttl,
+                        new_status,
+                        existing["id"],
+                    ),
+                )
+                row = conn.execute("SELECT * FROM iocs WHERE id = ?", (existing["id"],)).fetchone()
+            else:
+                cur = conn.execute(
+                    """
+                    INSERT INTO iocs (
+                        ioc_type, value, confidence, malware_family, threat_actor, attack_vector,
+                        mitre_techniques_json, source_name, reference_url, cluster_id, tags_json,
+                        first_seen_at, last_seen_at, expires_at, ttl_days, status
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        payload.ioc_type,
+                        norm_val,
+                        payload.confidence,
+                        payload.malware_family,
+                        payload.threat_actor,
+                        payload.attack_vector,
+                        json.dumps(sorted(set(payload.mitre_techniques))),
+                        payload.source_name,
+                        payload.reference_url,
+                        payload.cluster_id,
+                        json.dumps(sorted(set(payload.tags))),
+                        first_seen,
+                        now_iso,
+                        expires_at,
+                        ttl,
+                        status,
+                    ),
+                )
+                row = conn.execute("SELECT * FROM iocs WHERE id = ?", (cur.lastrowid,)).fetchone()
+            assert row is not None
+            return self._row_to_ioc(row, now_iso)
+
+    def expire_stale_iocs(self) -> int:
+        now_iso = utc_now_iso()
+        with self.connect() as conn:
+            cur = conn.execute(
+                "UPDATE iocs SET status = 'expired' WHERE status = 'active' AND expires_at <= ?",
+                (now_iso,),
+            )
+            return cur.rowcount
+
+    def list_iocs(
+        self,
+        *,
+        ioc_type: str | None = None,
+        include_expired: bool = False,
+        min_confidence: int | None = None,
+        search: str | None = None,
+        cluster_id: int | None = None,
+        limit: int = 200,
+    ) -> list[IOCOut]:
+        now_iso = utc_now_iso()
+        self.expire_stale_iocs()
+        clauses: list[str] = []
+        params: list[Any] = []
+        if not include_expired:
+            clauses.append("status = 'active' AND expires_at > ?")
+            params.append(now_iso)
+        if ioc_type:
+            clauses.append("ioc_type = ?")
+            params.append(ioc_type)
+        if min_confidence is not None:
+            clauses.append("confidence >= ?")
+            params.append(min_confidence)
+        if cluster_id is not None:
+            clauses.append("cluster_id = ?")
+            params.append(cluster_id)
+        if search:
+            like = f"%{search.strip()}%"
+            clauses.append(
+                "(value LIKE ? OR malware_family LIKE ? OR threat_actor LIKE ? OR source_name LIKE ? OR tags_json LIKE ?)"
+            )
+            params.extend([like, like, like, like, like])
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        with self.connect() as conn:
+            rows = conn.execute(
+                f"SELECT * FROM iocs {where_sql} ORDER BY CASE status WHEN 'active' THEN 0 WHEN 'expired' THEN 1 ELSE 2 END, confidence DESC, last_seen_at DESC LIMIT ?",
+                (*params, limit),
+            ).fetchall()
+        return [self._row_to_ioc(r, now_iso) for r in rows]
+
+    def list_active_iocs_for_cluster(self, cluster: ClusterOut, *, limit: int = 30) -> list[IOCOut]:
+        """Return active, non-expired IOCs linked directly to cluster or matching its threat actors/malware/CVEs."""
+        now_iso = utc_now_iso()
+        self.expire_stale_iocs()
+        all_active = self.list_iocs(include_expired=False, limit=300)
+        actors_lower = {a.lower() for a in cluster.threat_actors}
+        cves_lower = {c.lower() for c in cluster.cves}
+        title_lower = f"{cluster.title} {cluster.summary}".lower()
+        matched: list[IOCOut] = []
+        for ioc in all_active:
+            if ioc.cluster_id == cluster.id:
+                matched.append(ioc)
+                continue
+            fam = (ioc.malware_family or "").lower()
+            act = (ioc.threat_actor or "").lower()
+            tags = {t.lower() for t in ioc.tags}
+            if (act and act in actors_lower) or (fam and (fam in actors_lower or fam in title_lower)):
+                matched.append(ioc)
+                continue
+            if cves_lower and cves_lower.intersection(tags):
+                matched.append(ioc)
+        return matched[:limit]
+
+    def update_ioc_status(self, ioc_id: int, status: str) -> IOCOut | None:
+        now_iso = utc_now_iso()
+        with self.connect() as conn:
+            row = conn.execute("SELECT * FROM iocs WHERE id = ?", (ioc_id,)).fetchone()
+            if not row:
+                return None
+            if status == "active":
+                new_exp = (datetime.now(timezone.utc) + timedelta(days=max(row["ttl_days"], 7))).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+                conn.execute("UPDATE iocs SET status = 'active', expires_at = ?, last_seen_at = ? WHERE id = ?", (new_exp, now_iso, ioc_id))
+            else:
+                conn.execute("UPDATE iocs SET status = ? WHERE id = ?", (status, ioc_id))
+            updated = conn.execute("SELECT * FROM iocs WHERE id = ?", (ioc_id,)).fetchone()
+            return self._row_to_ioc(updated, now_iso) if updated else None
+
+    def delete_ioc(self, ioc_id: int) -> bool:
+        with self.connect() as conn:
+            cur = conn.execute("DELETE FROM iocs WHERE id = ?", (ioc_id,))
+            return cur.rowcount > 0
+
+    # ---- Ransomware Leak-Site Victims ----
+
+    def upsert_ransomware_victim(self, payload: RansomwareVictimCreate) -> RansomwareVictimOut:
+        now_iso = utc_now_iso()
+        discovered = payload.discovered_at or now_iso
+        with self.connect() as conn:
+            existing = conn.execute(
+                "SELECT * FROM ransomware_victims WHERE group_name = ? AND victim_name = ?",
+                (payload.group_name.strip(), payload.victim_name.strip()),
+            ).fetchone()
+            if existing:
+                conn.execute(
+                    """
+                    UPDATE ransomware_victims SET
+                        sector = CASE WHEN ? != 'Unknown' THEN ? ELSE sector END,
+                        country = COALESCE(?, country),
+                        website = COALESCE(?, website),
+                        post_title = COALESCE(?, post_title),
+                        published_at = COALESCE(?, published_at),
+                        source_url = COALESCE(?, source_url),
+                        description = CASE WHEN length(?) > length(description) THEN ? ELSE description END,
+                        tags_json = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        payload.sector,
+                        payload.sector,
+                        payload.country,
+                        payload.website,
+                        payload.post_title,
+                        payload.published_at,
+                        payload.source_url,
+                        payload.description,
+                        payload.description,
+                        json.dumps(sorted(set(json.loads(existing["tags_json"] or "[]")) | set(payload.tags))),
+                        existing["id"],
+                    ),
+                )
+                row = conn.execute("SELECT * FROM ransomware_victims WHERE id = ?", (existing["id"],)).fetchone()
+            else:
+                cur = conn.execute(
+                    """
+                    INSERT INTO ransomware_victims (
+                        victim_name, group_name, sector, country, website, post_title,
+                        discovered_at, published_at, source_url, description, tags_json
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        payload.victim_name.strip(),
+                        payload.group_name.strip(),
+                        payload.sector.strip() or "Unknown",
+                        payload.country,
+                        payload.website,
+                        payload.post_title,
+                        discovered,
+                        payload.published_at,
+                        payload.source_url,
+                        payload.description,
+                        json.dumps(sorted(set(payload.tags))),
+                    ),
+                )
+                row = conn.execute("SELECT * FROM ransomware_victims WHERE id = ?", (cur.lastrowid,)).fetchone()
+            assert row is not None
+            return self._row_to_victim(row, self.get_org_watch_profile())
+
+    @staticmethod
+    def _row_to_victim(row: sqlite3.Row, profile: OrgWatchProfileOut) -> RansomwareVictimOut:
+        sector_lower = (row["sector"] or "").lower()
+        hay = f"{row['victim_name']} {row['sector']} {row['description']} {row['website'] or ''}".lower()
+        sector_match = any(s.lower() in sector_lower or sector_lower in s.lower() for s in profile.sectors if s)
+        peer_match = any(k.lower() in hay for k in profile.peer_keywords if k)
+        domain_match = any(d.lower() in hay for d in profile.org_domains if d)
+        return RansomwareVictimOut(
+            id=row["id"],
+            victim_name=row["victim_name"],
+            group_name=row["group_name"],
+            sector=row["sector"],
+            country=row["country"],
+            website=row["website"],
+            post_title=row["post_title"],
+            discovered_at=row["discovered_at"],
+            published_at=row["published_at"],
+            source_url=row["source_url"],
+            description=row["description"],
+            tags=json.loads(row["tags_json"] or "[]"),
+            matches_org_profile=bool(sector_match or peer_match or domain_match),
+        )
+
+    def list_ransomware_victims(
+        self,
+        *,
+        sector: str | None = None,
+        group_name: str | None = None,
+        profile_only: bool = False,
+        search: str | None = None,
+        limit: int = 120,
+    ) -> list[RansomwareVictimOut]:
+        profile = self.get_org_watch_profile()
+        clauses: list[str] = []
+        params: list[Any] = []
+        if sector:
+            clauses.append("lower(sector) LIKE ?")
+            params.append(f"%{sector.strip().lower()}%")
+        if group_name:
+            clauses.append("lower(group_name) = ?")
+            params.append(group_name.strip().lower())
+        if search:
+            like = f"%{search.strip()}%"
+            clauses.append("(victim_name LIKE ? OR group_name LIKE ? OR sector LIKE ? OR description LIKE ?)")
+            params.extend([like, like, like, like])
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        with self.connect() as conn:
+            rows = conn.execute(
+                f"SELECT * FROM ransomware_victims {where_sql} ORDER BY discovered_at DESC LIMIT ?",
+                (*params, limit),
+            ).fetchall()
+        out = [self._row_to_victim(r, profile) for r in rows]
+        if profile_only:
+            out = [v for v in out if v.matches_org_profile]
+        return out
+
+    # ---- IAB Listings & Infostealer Domain Mentions ----
+
+    def create_exposure_mention(self, payload: ExposureMentionCreate) -> ExposureMentionOut:
+        observed = payload.observed_at or utc_now_iso()
+        with self.connect() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO exposure_mentions (
+                    mention_type, matched_domain, source_name, actor_or_stealer, access_type,
+                    severity, confidence, summary, reference_url, observed_at, status, tags_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?)
+                """,
+                (
+                    payload.mention_type,
+                    payload.matched_domain.strip().lower(),
+                    payload.source_name,
+                    payload.actor_or_stealer,
+                    payload.access_type,
+                    payload.severity,
+                    payload.confidence,
+                    payload.summary,
+                    payload.reference_url,
+                    observed,
+                    json.dumps(sorted(set(payload.tags))),
+                ),
+            )
+            row = conn.execute("SELECT * FROM exposure_mentions WHERE id = ?", (cur.lastrowid,)).fetchone()
+            assert row is not None
+            return self._row_to_exposure(row)
+
+    @staticmethod
+    def _row_to_exposure(row: sqlite3.Row) -> ExposureMentionOut:
+        return ExposureMentionOut(
+            id=row["id"],
+            mention_type=row["mention_type"],
+            matched_domain=row["matched_domain"],
+            source_name=row["source_name"],
+            actor_or_stealer=row["actor_or_stealer"],
+            access_type=row["access_type"],
+            severity=row["severity"],
+            confidence=row["confidence"],
+            summary=row["summary"],
+            reference_url=row["reference_url"],
+            observed_at=row["observed_at"],
+            status=row["status"],
+            tags=json.loads(row["tags_json"] or "[]"),
+        )
+
+    def list_exposure_mentions(
+        self,
+        *,
+        mention_type: str | None = None,
+        status: str | None = None,
+        domain: str | None = None,
+        limit: int = 100,
+    ) -> list[ExposureMentionOut]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if mention_type:
+            clauses.append("mention_type = ?")
+            params.append(mention_type)
+        if status:
+            clauses.append("status = ?")
+            params.append(status)
+        if domain:
+            clauses.append("lower(matched_domain) LIKE ?")
+            params.append(f"%{domain.strip().lower()}%")
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        with self.connect() as conn:
+            rows = conn.execute(
+                f"SELECT * FROM exposure_mentions {where_sql} ORDER BY CASE status WHEN 'open' THEN 0 WHEN 'investigating' THEN 1 ELSE 2 END, observed_at DESC LIMIT ?",
+                (*params, limit),
+            ).fetchall()
+        return [self._row_to_exposure(r) for r in rows]
+
+    def update_exposure_status(self, mention_id: int, status: str) -> ExposureMentionOut | None:
+        with self.connect() as conn:
+            cur = conn.execute("UPDATE exposure_mentions SET status = ? WHERE id = ?", (status, mention_id))
+            if cur.rowcount == 0:
+                return None
+            row = conn.execute("SELECT * FROM exposure_mentions WHERE id = ?", (mention_id,)).fetchone()
+            return self._row_to_exposure(row) if row else None
+
     def get_stats(self, *, user_id: int | None = None) -> StatsOut:
+        self.expire_stale_iocs()
+        now_iso = utc_now_iso()
         with self.connect() as conn:
             total_sources = conn.execute("SELECT COUNT(*) FROM sources").fetchone()[0]
             enabled_sources = conn.execute("SELECT COUNT(*) FROM sources WHERE enabled = 1").fetchone()[0]
@@ -1514,6 +2057,18 @@ class Database:
             ).fetchone()[0]
             high_clusters = conn.execute(
                 "SELECT COUNT(*) FROM clusters WHERE severity_tier = 'high'"
+            ).fetchone()[0]
+            active_iocs_count = conn.execute(
+                "SELECT COUNT(*) FROM iocs WHERE status = 'active' AND expires_at > ?",
+                (now_iso,),
+            ).fetchone()[0]
+            expired_iocs_count = conn.execute(
+                "SELECT COUNT(*) FROM iocs WHERE status = 'expired' OR (status = 'active' AND expires_at <= ?)",
+                (now_iso,),
+            ).fetchone()[0]
+            ransomware_victims_count = conn.execute("SELECT COUNT(*) FROM ransomware_victims").fetchone()[0]
+            open_exposures_count = conn.execute(
+                "SELECT COUNT(*) FROM exposure_mentions WHERE status != 'resolved'"
             ).fetchone()[0]
             if user_id is not None:
                 alert_rules_count = conn.execute(
@@ -1556,6 +2111,10 @@ class Database:
             high_clusters=high_clusters,
             alert_rules_count=alert_rules_count,
             unacknowledged_alerts=unack_alerts,
+            active_iocs_count=active_iocs_count,
+            expired_iocs_count=expired_iocs_count,
+            ransomware_victims_count=ransomware_victims_count,
+            open_exposures_count=open_exposures_count,
             by_category=dict(sorted(by_category.items(), key=lambda kv: (-kv[1], kv[0]))),
             by_attack_vector=dict(sorted(by_vector.items(), key=lambda kv: (-kv[1], kv[0]))),
             last_ingest_at=self.get_meta("last_ingest_at"),

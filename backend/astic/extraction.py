@@ -116,15 +116,32 @@ ATTACK_VECTOR_RULES: list[tuple[str, tuple[str, ...]]] = [
         "Detection Rules & Signatures",
         (
             "sigma rule", "sigmahq", "elastic detection", "detection rule", "yara rule",
-            "nuclei template", "snort rule", "suricata", "hunting query", "kql", "siem rule",
+            "yara-forge", "signature-base", "nuclei template", "snort rule", "suricata",
+            "hunting query", "kql", "cql", "siem rule",
+        ),
+    ),
+    (
+        "RMM Tool Abuse",
+        (
+            "rmm tool", "lolrmm", "anydesk", "screenconnect", "connectwise control",
+            "atera", "splashtop", "rustdesk", "meshagent", "tactical rmm", "simplehelp",
+            "superops", "netbird", "remote monitoring and management",
+        ),
+    ),
+    (
+        "BYOVD & LOLBins Abuse",
+        (
+            "byovd", "bring your own vulnerable driver", "loldrivers", "vulnerable driver",
+            "kernel driver abuse", "edr killer", "edr bypass", "lolbin", "lolbins", "lolbas",
+            "living off the land", "lotl", "mshta", "rundll32", "regsvr32", "certutil", "bitsadmin",
         ),
     ),
     (
         "C2 & Malware Tradecraft",
         (
             "infostealer", "stealer", "loader", "backdoor", "trojan", "botnet", "rat ",
-            "command and control", "c2 ", "living off the land", "lotl", "lolbins", "edr bypass",
-            "byovd", "rootkit", "implant", "webshell",
+            "command and control", "c2 ", "rootkit", "implant", "webshell",
+            "initial access broker", "iab ", "stealer log",
         ),
     ),
     (

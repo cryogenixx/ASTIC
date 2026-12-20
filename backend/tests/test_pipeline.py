@@ -360,12 +360,13 @@ class ASTICPipelineTests(unittest.TestCase):
             thread.join(timeout=3)
 
     def test_static_site_export(self) -> None:
+        from astic.default_feeds import DEFAULT_FEEDS
         from astic.static_site import export_static_site
 
         out_dir = Path(self.tmpdir.name) / "pages_site"
         summary = export_static_site(self.db, out_dir, fallback_demo=True, source_mode="demo")
         self.assertGreaterEqual(summary["clusters"], 10)
-        self.assertEqual(summary["sources"], 23)
+        self.assertEqual(summary["sources"], len(DEFAULT_FEEDS))
         self.assertTrue((out_dir / "index.html").exists())
         self.assertTrue((out_dir / ".nojekyll").exists())
         self.assertTrue((out_dir / "static" / "app.js").exists())
@@ -373,6 +374,9 @@ class ASTICPipelineTests(unittest.TestCase):
         self.assertTrue((out_dir / "digests" / "trend_3d.md").exists())
         self.assertTrue((out_dir / "digests" / "trend_3d.html").exists())
         self.assertTrue((out_dir / "digests" / "misp-bundle.json").exists())
+        self.assertTrue((out_dir / "api-data" / "iocs.json").exists())
+        self.assertTrue((out_dir / "api-data" / "adversary.json").exists())
+        self.assertTrue((out_dir / "api-data" / "hunts.json").exists())
 
         html = (out_dir / "index.html").read_text(encoding="utf-8")
         self.assertIn("window.ASTIC_STATIC_MODE = true;", html)
@@ -381,8 +385,94 @@ class ASTICPipelineTests(unittest.TestCase):
 
         clusters = json.loads((out_dir / "api-data" / "clusters.json").read_text(encoding="utf-8"))
         digests = json.loads((out_dir / "api-data" / "digests.json").read_text(encoding="utf-8"))
+        hunts = json.loads((out_dir / "api-data" / "hunts.json").read_text(encoding="utf-8"))
         self.assertGreaterEqual(len(clusters), 10)
         self.assertSetEqual(set(digests.keys()), {"daily", "trend_3d", "weekly"})
+        self.assertGreaterEqual(len(hunts), 10)
+
+    def test_adversary_iocs_expiry_and_cql_hunts(self) -> None:
+        from astic.hunt_cql import generate_cql_hunt_for_cluster
+        from astic.intel_feeds import (
+            parse_loldrivers_json,
+            parse_lolrmm_json,
+            parse_malwarebazaar_csv,
+            parse_ransomware_live_json,
+            parse_threatfox_json,
+            parse_urlhaus_json,
+        )
+        from astic.misp_export import export_clusters_to_misp
+        from astic.models import OrgWatchProfileUpdate
+
+        # 1. Structured feed parsers
+        _, r_entries, victims = parse_ransomware_live_json(
+            json.dumps(
+                [{"victim": "Acme FinTech", "group": "RansomHub", "activity": "Financial", "country": "US", "discovered": "2026-12-19 10:00:00"}]
+            ).encode()
+        )
+        self.assertEqual(len(victims), 1)
+        self.assertEqual(len(r_entries), 1)
+
+        _, drv_entries, drv_iocs = parse_loldrivers_json(
+            json.dumps(
+                [{"Id": "drv-1", "Category": "vulnerable driver", "Created": "2026-12-18", "CVE": ["CVE-2026-99999"], "KnownVulnerableSamples": [{"Filename": "rtcore64.sys", "SHA256": "a" * 64}]}]
+            ).encode()
+        )
+        self.assertEqual(len(drv_entries), 1)
+        self.assertEqual(len(drv_iocs), 1)
+        self.assertEqual(drv_iocs[0].ttl_days, 180)
+
+        _, rmm_entries = parse_lolrmm_json(json.dumps([{"Name": "AnyDesk", "Description": "RMM tool"}]).encode())
+        self.assertEqual(len(rmm_entries), 1)
+
+        _, _, tf_iocs = parse_threatfox_json(
+            json.dumps({"1": [{"ioc_type": "ip:port", "ioc_value": "198.51.100.22:443", "confidence_level": 90, "malware_printable": "Lumma", "tags": ["c2"]}]}).encode()
+        )
+        self.assertEqual(len(tf_iocs), 1)
+        self.assertEqual(tf_iocs[0].ioc_type, "ip")
+        self.assertEqual(tf_iocs[0].value, "198.51.100.22")
+        self.assertEqual(tf_iocs[0].ttl_days, 7)
+
+        _, _, uh_iocs = parse_urlhaus_json(
+            json.dumps({"1": [{"url": "https://bad.example/drop.exe", "url_status": "online", "tags": ["lumma"]}]}).encode()
+        )
+        self.assertEqual(len(uh_iocs), 1)
+        self.assertEqual(uh_iocs[0].ttl_days, 14)
+
+        _, _, mb_iocs = parse_malwarebazaar_csv(
+            (f'# header\n"2026-12-19 12:00:00","{"b" * 64}","md5","sha1","rep","file.exe","exe","mime","Lumma"\n').encode()
+        )
+        self.assertEqual(len(mb_iocs), 1)
+        self.assertEqual(mb_iocs[0].malware_family, "Lumma")
+
+        # 2. Demo data expiry, org profile sector matching, CQL hunt & MISP active IOCs
+        seed_demo_data(self.db)
+        active_iocs = self.db.list_iocs(include_expired=False)
+        all_iocs = self.db.list_iocs(include_expired=True)
+        self.assertEqual(len(active_iocs), 8)
+        self.assertEqual(len(all_iocs), 10)
+        self.assertTrue(all(not i.is_expired for i in active_iocs))
+
+        self.db.update_org_watch_profile(OrgWatchProfileUpdate(sectors=["Healthcare"], org_domains=["corp.example"], peer_keywords=[]))
+        hc_victims = self.db.list_ransomware_victims(profile_only=True)
+        self.assertEqual(len(hc_victims), 1)
+        self.assertEqual(hc_victims[0].sector, "Healthcare")
+
+        clusters = self.db.list_clusters(limit=20)
+        fortinet = next(c for c in clusters if "CVE-2026-21410" in c.cves)
+        hunt = generate_cql_hunt_for_cluster(self.db, fortinet)
+        self.assertIn("#event_simpleName=", hunt.cql_query)
+        self.assertIsNotNone(hunt.ioc_sweep_cql)
+        self.assertIn("185.220.101.47", hunt.ioc_sweep_cql or "")
+        self.assertNotIn("45.141.87.19", hunt.ioc_sweep_cql or "")  # expired IP excluded!
+
+        misp_ev = export_clusters_to_misp(
+            [fortinet],
+            single_event=True,
+            iocs_by_cluster={fortinet.id: self.db.list_active_iocs_for_cluster(fortinet)},
+        )
+        attr_vals = [a["value"] for a in misp_ev["Event"]["Attribute"]]
+        self.assertIn("185.220.101.47", attr_vals)
+        self.assertNotIn("45.141.87.19", attr_vals)
 
 
 if __name__ == "__main__":
