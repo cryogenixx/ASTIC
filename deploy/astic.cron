@@ -1,0 +1,19 @@
+# ASTIC Scheduled Polling & Digest Crontab
+# Install with: crontab -e (adjust ASTIC_DIR and email/webhook targets)
+
+ASTIC_DIR=/home/antigravity/astic
+
+# Poll due RSS/JSON feeds every 15 minutes (honors each source's poll_interval_minutes) & fire watchlist alerts
+*/15 * * * * $ASTIC_DIR/astic poll-once >> /var/log/astic-poll.log 2>&1
+
+# Daily Tactical Digest (24h) — every day at 07:30
+30 7 * * * $ASTIC_DIR/astic digest daily --format html -o $ASTIC_DIR/data/daily-digest.html
+# 30 7 * * * $ASTIC_DIR/astic email --cadence daily --to soc@example.com
+
+# 3-Day Threat Trend Report (72h) — every 3 days at 08:00
+0 8 */3 * * $ASTIC_DIR/astic digest 3d --format html -o $ASTIC_DIR/data/3day-trend.html
+# 0 8 */3 * * $ASTIC_DIR/astic email --cadence 3d --to cti-team@example.com
+
+# Weekly Cyber Intelligence Digest (7d) — Mondays at 08:15
+15 8 * * 1 $ASTIC_DIR/astic digest weekly --format html -o $ASTIC_DIR/data/weekly-digest.html
+# 15 8 * * 1 $ASTIC_DIR/astic email --cadence weekly --to leadership@example.com

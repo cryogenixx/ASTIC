@@ -1,0 +1,1867 @@
+const CATEGORY_LABELS = {
+  cve_kev: "CVE & KEV Releases",
+  vendor_advisory: "Vendor Advisories",
+  adversary_campaign: "Adversary Campaigns",
+  detection_content: "Detection Content",
+  supply_chain: "Supply Chain & OSS",
+  gov_bulletin: "Gov & CERT Bulletins",
+  tradecraft: "Tradecraft & Research",
+  news: "Cybersecurity News",
+};
+
+const MATURITY_LABELS = {
+  weaponized_kev: "Weaponized (CISA KEV)",
+  active_exploitation: "Active Exploitation",
+  poc_available: "PoC Observed",
+  unproven: "Unproven",
+  unknown: "Unknown",
+};
+
+const state = {
+  authProviders: null,
+  currentUser: null,
+  currentSession: null,
+  authMode: "login", // "login" | "register"
+  mfaChallengeToken: null,
+  mfaRecoveryCodes: [],
+  sessions: [],
+  users: [],
+  oktaConfig: null,
+  secTab: "mfa",
+  clusters: [],
+  sources: [],
+  stats: null,
+  alertRules: [],
+  alertEvents: [],
+  scheduler: null,
+  selectedClusterId: null,
+  alertsTab: "events",
+  editingRuleId: null,
+  filters: {
+    search: "",
+    category: "",
+    attack_vector: "",
+    kev_only: false,
+    min_cvss: "",
+    min_epss: "",
+    exploit_maturity: "",
+    sort: "priority",
+  },
+  editingSourceId: null,
+  lastBriefing: null,
+  digestCadence: "trend_3d",
+};
+
+const $ = (id) => document.getElementById(id);
+
+function escapeHtml(str) {
+  if (str === null || str === undefined) return "";
+  return String(str)
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;")
+    .replaceAll("'", "&#39;");
+}
+
+function relativeTime(isoStr) {
+  if (!isoStr) return "—";
+  const dt = new Date(isoStr);
+  const diffSec = Math.max(0, Math.floor((Date.now() - dt.getTime()) / 1000));
+  if (diffSec < 60) return "just now";
+  if (diffSec < 3600) return `${Math.floor(diffSec / 60)}m ago`;
+  if (diffSec < 86400) return `${Math.floor(diffSec / 3600)}h ago`;
+  const days = Math.floor(diffSec / 86400);
+  if (days < 30) return `${days}d ago`;
+  return isoStr.slice(0, 10);
+}
+
+function showBanner(message, isError = false) {
+  const el = $("status-banner");
+  el.textContent = message;
+  el.classList.toggle("error", isError);
+  el.classList.remove("hidden");
+  clearTimeout(showBanner._timer);
+  showBanner._timer = setTimeout(() => el.classList.add("hidden"), 6500);
+}
+
+async function apiFetch(path, options = {}) {
+  const resp = await fetch(path, {
+    credentials: "same-origin",
+    headers: { "Content-Type": "application/json", ...(options.headers || {}) },
+    ...options,
+  });
+  if (resp.status === 204) return null;
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok) {
+    const err = new Error(data.detail || `Request failed (${resp.status})`);
+    err.status = resp.status;
+    if (resp.status === 401 && !path.startsWith("/api/auth/")) {
+      showAuthGate("Your session expired. Please sign in again.");
+    }
+    throw err;
+  }
+  return data;
+}
+
+async function loadAll() {
+  await Promise.all([loadStats(), loadClusters(), loadSources(), loadAlerts()]);
+}
+
+async function loadStats() {
+  state.stats = await apiFetch("/api/stats");
+  renderStats();
+  renderSidebarFilters();
+}
+
+async function loadClusters() {
+  const params = new URLSearchParams();
+  const f = state.filters;
+  if (f.search.trim()) params.set("search", f.search.trim());
+  if (f.category) params.set("category", f.category);
+  if (f.attack_vector) params.set("attack_vector", f.attack_vector);
+  if (f.kev_only) params.set("kev_only", "true");
+  if (f.min_cvss) params.set("min_cvss", f.min_cvss);
+  if (f.min_epss) params.set("min_epss", f.min_epss);
+  if (f.exploit_maturity) params.set("exploit_maturity", f.exploit_maturity);
+  params.set("sort", f.sort);
+
+  state.clusters = await apiFetch(`/api/clusters?${params.toString()}`);
+  renderClusters();
+}
+
+async function loadSources() {
+  state.sources = await apiFetch("/api/sources");
+  renderSourcesTable();
+}
+
+async function loadScheduler() {
+  state.scheduler = await apiFetch("/api/scheduler");
+  renderSchedulerBar();
+}
+
+async function loadAlerts() {
+  const [rules, events] = await Promise.all([
+    apiFetch("/api/alerts/rules"),
+    apiFetch("/api/alerts/events?limit=100"),
+  ]);
+  state.alertRules = rules;
+  state.alertEvents = events;
+  renderAlertsUI();
+}
+
+function renderStats() {
+  const s = state.stats;
+  if (!s) return;
+  $("stat-clusters").textContent = String(s.total_clusters);
+  $("stat-critical").textContent = String(s.critical_clusters);
+  $("stat-kev").textContent = String(s.kev_clusters);
+  $("stat-sources").textContent = `${s.enabled_sources}/${s.total_sources}`;
+  $("last-ingest-label").textContent = s.last_ingest_at
+    ? `Last sync: ${relativeTime(s.last_ingest_at)}`
+    : "Not synced yet";
+
+  const badge = $("alerts-badge");
+  const unread = s.unacknowledged_alerts || 0;
+  badge.textContent = String(unread);
+  badge.classList.toggle("hidden", unread === 0);
+}
+
+function renderSidebarFilters() {
+  const s = state.stats;
+  if (!s) return;
+
+  const catList = $("category-list");
+  const catItems = [
+    { key: "", label: "All Streams", count: s.total_clusters },
+    ...Object.entries(CATEGORY_LABELS).map(([key, label]) => ({
+      key,
+      label,
+      count: s.by_category[key] || 0,
+    })),
+  ];
+  catList.innerHTML = catItems
+    .map(
+      (item) => `
+      <li>
+        <button
+          type="button"
+          class="nav-item-btn ${state.filters.category === item.key ? "active" : ""}"
+          data-category="${escapeHtml(item.key)}"
+        >
+          <span>${escapeHtml(item.label)}</span>
+          <span class="nav-count">${item.count}</span>
+        </button>
+      </li>`
+    )
+    .join("");
+
+  catList.querySelectorAll("button").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.filters.category = btn.dataset.category || "";
+      renderSidebarFilters();
+      loadClusters();
+    });
+  });
+
+  const vecList = $("vector-list");
+  const vecEntries = Object.entries(s.by_attack_vector || {});
+  if (vecEntries.length === 0) {
+    vecList.innerHTML = `<li class="muted-text" style="padding:4px 8px;font-size:12px;">No vectors indexed yet</li>`;
+  } else {
+    vecList.innerHTML = vecEntries
+      .map(
+        ([vec, count]) => `
+        <li>
+          <button
+            type="button"
+            class="nav-item-btn ${state.filters.attack_vector === vec ? "active" : ""}"
+            data-vector="${escapeHtml(vec)}"
+          >
+            <span>${escapeHtml(vec)}</span>
+            <span class="nav-count">${count}</span>
+          </button>
+        </li>`
+      )
+      .join("");
+
+    vecList.querySelectorAll("button").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const v = btn.dataset.vector || "";
+        state.filters.attack_vector = state.filters.attack_vector === v ? "" : v;
+        renderSidebarFilters();
+        loadClusters();
+      });
+    });
+  }
+}
+
+function renderClusters() {
+  const list = $("cluster-list");
+  const countEl = $("stream-count");
+  const clusters = state.clusters;
+
+  countEl.textContent = `${clusters.length} correlated threat ${clusters.length === 1 ? "cluster" : "clusters"}`;
+
+  if (!clusters.length) {
+    list.innerHTML = `
+      <div class="empty-state">
+        <h3>No Threat Clusters to Display</h3>
+        <p>
+          Refresh your configured RSS feeds to pull live intelligence, adjust your active filters,
+          or load the built-in sample CTI dataset to inspect multi-source clustering and CVSS/EPSS/KEV scoring.
+        </p>
+        <div class="empty-actions">
+          <button id="empty-btn-demo" class="btn btn-primary" type="button">Load Sample Intel</button>
+          <button id="empty-btn-ingest" class="btn btn-secondary" type="button">Refresh Live Feeds</button>
+        </div>
+      </div>`;
+    $("empty-btn-demo")?.addEventListener("click", handleSeedDemo);
+    $("empty-btn-ingest")?.addEventListener("click", handleIngest);
+    return;
+  }
+
+  list.innerHTML = clusters
+    .map((c) => {
+      const cvssStr = c.max_cvss !== null && c.max_cvss !== undefined ? c.max_cvss.toFixed(1) : "—";
+      const epssStr = c.max_epss !== null && c.max_epss !== undefined ? `${(c.max_epss * 100).toFixed(1)}%` : "—";
+      const matLabel = MATURITY_LABELS[c.exploit_maturity] || c.exploit_maturity;
+      const cats = (c.categories || []).map((k) => CATEGORY_LABELS[k] || k).join(" · ");
+
+      const pills = [
+        ...(c.cves || []).slice(0, 4).map((id) => `<span class="pill pill-cve">${escapeHtml(id)}</span>`),
+        ...(c.mitre_techniques || []).slice(0, 3).map((t) => `<span class="pill pill-mitre">${escapeHtml(t)}</span>`),
+        ...(c.threat_actors || []).slice(0, 2).map((a) => `<span class="pill pill-actor">${escapeHtml(a)}</span>`),
+        ...(c.vendors || []).slice(0, 3).map((v) => `<span class="pill">${escapeHtml(v)}</span>`),
+      ].join("");
+
+      return `
+        <article class="cluster-card tier-${escapeHtml(c.severity_tier)}" data-cluster-id="${c.id}" tabindex="0">
+          <div class="score-col">
+            <div class="score-number">${Math.round(c.priority_score)}</div>
+            <span class="tier-label">${escapeHtml(c.severity_tier)}</span>
+          </div>
+
+          <div class="cluster-body">
+            <div class="cluster-kicker">
+              <span class="vector-tag">${escapeHtml(c.primary_attack_vector)}</span>
+              ${c.has_kev ? `<span class="kev-pill">CISA KEV</span>` : ""}
+              <span class="muted-text">${escapeHtml(cats)}</span>
+            </div>
+
+            <h3 class="cluster-title">${escapeHtml(c.title)}</h3>
+            <p class="cluster-summary">${escapeHtml(c.summary)}</p>
+
+            ${pills ? `<div class="entity-row">${pills}</div>` : ""}
+
+            <div class="cluster-meta-line">
+              <span>${c.source_count} ${c.source_count === 1 ? "source" : "sources"} (${c.article_count} ${c.article_count === 1 ? "item" : "items"})</span>
+              <span>•</span>
+              <span>Updated ${relativeTime(c.last_seen)}</span>
+              <span>•</span>
+              <span class="mono-meta">${escapeHtml(c.clustering_method)}</span>
+            </div>
+          </div>
+
+          <div class="telemetry-col">
+            <div class="telemetry-grid">
+              <div class="t-metric">
+                <span class="t-metric-label">Max CVSS</span>
+                <span class="t-metric-val">${cvssStr}</span>
+              </div>
+              <div class="t-metric">
+                <span class="t-metric-label">Max EPSS</span>
+                <span class="t-metric-val">${epssStr}</span>
+              </div>
+            </div>
+            <div class="maturity-box">
+              <span class="t-metric-label">Exploit Maturity</span>
+              <span class="maturity-val mat-${escapeHtml(c.exploit_maturity)}">${escapeHtml(matLabel)}</span>
+            </div>
+            <div class="source-badge-line">
+              <span>Inspect ${c.article_count} linked ${c.article_count === 1 ? "story" : "stories"}</span>
+              <span>&rarr;</span>
+            </div>
+          </div>
+        </article>`;
+    })
+    .join("");
+
+  list.querySelectorAll(".cluster-card").forEach((card) => {
+    const open = () => openClusterDrawer(Number(card.dataset.clusterId));
+    card.addEventListener("click", open);
+    card.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" || e.key === " ") {
+        e.preventDefault();
+        open();
+      }
+    });
+  });
+}
+
+async function openClusterDrawer(clusterId) {
+  state.selectedClusterId = clusterId;
+  const cluster = await apiFetch(`/api/clusters/${clusterId}`);
+  const tierEl = $("drawer-tier");
+  tierEl.textContent = `${cluster.severity_tier.toUpperCase()} • ${Math.round(cluster.priority_score)}/100`;
+  tierEl.className = `tier-badge ${cluster.severity_tier}`;
+  $("drawer-method").textContent = `Clustered via ${cluster.clustering_method}`;
+
+  const cveSection =
+    cluster.cve_details && cluster.cve_details.length
+      ? `
+      <section>
+        <h3 class="drawer-section-title">Vulnerability Telemetry (CVSS / EPSS / KEV / Exploit Maturity)</h3>
+        <table class="cve-detail-table">
+          <thead>
+            <tr>
+              <th>CVE</th>
+              <th>CVSS</th>
+              <th>EPSS</th>
+              <th>KEV / Maturity</th>
+              <th>Details</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${cluster.cve_details
+              .map((d) => {
+                const cvss = d.cvss_score !== null ? `${d.cvss_score.toFixed(1)} (${d.cvss_severity || ""})` : "—";
+                const epss =
+                  d.epss_score !== null
+                    ? `${(d.epss_score * 100).toFixed(1)}% <span class="muted-text">(p${Math.round((d.epss_percentile || 0) * 100)})</span>`
+                    : "—";
+                const kev = d.in_kev
+                  ? `<span class="kev-pill">KEV</span>${d.kev_due_date ? `<div class="muted-text" style="margin-top:3px">Due ${escapeHtml(d.kev_due_date)}</div>` : ""}`
+                  : `<span class="mat-${escapeHtml(d.exploit_maturity)}">${escapeHtml(MATURITY_LABELS[d.exploit_maturity] || d.exploit_maturity)}</span>`;
+                const pocLinks = (d.poc_references || [])
+                  .slice(0, 2)
+                  .map((u) => `<div><a href="${escapeHtml(u)}" target="_blank" rel="noopener noreferrer">PoC / Exploit Ref</a></div>`)
+                  .join("");
+                return `
+                  <tr>
+                    <td class="pill-cve">${escapeHtml(d.cve_id)}</td>
+                    <td class="mono-meta" style="color:var(--text-primary)">${escapeHtml(cvss)}</td>
+                    <td class="mono-meta" style="color:var(--text-primary)">${epss}</td>
+                    <td>${kev}</td>
+                    <td>
+                      <div>${escapeHtml(d.description || "")}</div>
+                      ${d.cvss_vector ? `<div class="mono-meta" style="margin-top:4px">${escapeHtml(d.cvss_vector)}</div>` : ""}
+                      ${pocLinks}
+                    </td>
+                  </tr>`;
+              })
+              .join("")}
+          </tbody>
+        </table>
+      </section>`
+      : "";
+
+  const articlesHtml = (cluster.articles || [])
+    .map(
+      (a) => `
+      <div class="article-item">
+        <div class="article-item-head">
+          <span class="article-source">${escapeHtml(a.source_name)}</span>
+          <span>${escapeHtml(CATEGORY_LABELS[a.source_category] || a.source_category)} • ${relativeTime(a.published_at)}</span>
+        </div>
+        <a class="article-item-title" href="${escapeHtml(a.url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(a.title)}</a>
+        <p class="article-item-summary">${escapeHtml(a.summary)}</p>
+      </div>`
+    )
+    .join("");
+
+  $("drawer-body").innerHTML = `
+    <div>
+      <div class="cluster-kicker" style="margin-bottom:8px">
+        <span class="vector-tag">${escapeHtml(cluster.primary_attack_vector)}</span>
+        ${cluster.has_kev ? `<span class="kev-pill">CISA KEV</span>` : ""}
+      </div>
+      <h2 class="drawer-title">${escapeHtml(cluster.title)}</h2>
+      <p style="margin:0;color:var(--text-secondary)">${escapeHtml(cluster.summary)}</p>
+    </div>
+
+    <div class="entity-row">
+      ${(cluster.attack_vectors || []).map((v) => `<span class="pill">${escapeHtml(v)}</span>`).join("")}
+      ${(cluster.mitre_techniques || []).map((t) => `<span class="pill pill-mitre">${escapeHtml(t)}</span>`).join("")}
+      ${(cluster.threat_actors || []).map((a) => `<span class="pill pill-actor">${escapeHtml(a)}</span>`).join("")}
+      ${(cluster.vendors || []).map((v) => `<span class="pill">${escapeHtml(v)}</span>`).join("")}
+    </div>
+
+    ${cveSection}
+
+    <section>
+      <h3 class="drawer-section-title">Corroborated Source Coverage (${cluster.article_count})</h3>
+      <div class="article-list">${articlesHtml}</div>
+    </section>
+  `;
+
+  $("drawer-backdrop").classList.remove("hidden");
+  $("cluster-drawer").classList.remove("hidden");
+}
+
+function closeDrawer() {
+  $("drawer-backdrop").classList.add("hidden");
+  $("cluster-drawer").classList.add("hidden");
+}
+
+/* ---- Source CRUD Modal ---- */
+
+function openSourcesModal() {
+  $("sources-modal").classList.remove("hidden");
+  loadSources();
+  loadScheduler();
+}
+
+function renderSchedulerBar() {
+  const sc = state.scheduler;
+  if (!sc) return;
+  const dot = $("scheduler-dot");
+  dot.className = `status-dot ${sc.running ? "ok" : ""}`;
+  $("scheduler-label").textContent = sc.running
+    ? `Background Polling: Active (tick every ${sc.check_interval_seconds}s)`
+    : "Background Polling: Paused";
+  const parts = [`Due now: ${sc.due_source_count}`];
+  if (sc.last_poll_summary) parts.push(sc.last_poll_summary);
+  $("scheduler-meta").textContent = parts.join(" · ");
+  $("btn-scheduler-toggle").textContent = sc.running ? "Pause Polling" : "Resume Polling";
+}
+
+function downloadMispUrl(url, fallbackName) {
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = fallbackName;
+  a.click();
+}
+
+/* ---- Watchlist Alerts & Rules Modal ---- */
+
+function openAlertsModal() {
+  $("alerts-modal").classList.remove("hidden");
+  loadAlerts();
+}
+
+function closeAlertsModal() {
+  $("alerts-modal").classList.add("hidden");
+  resetRuleForm();
+}
+
+function switchAlertsTab(tab) {
+  state.alertsTab = tab;
+  document.querySelectorAll(".seg-tab[data-alerts-tab]").forEach((b) =>
+    b.classList.toggle("active", b.dataset.alertsTab === tab)
+  );
+  $("alerts-events-pane").classList.toggle("hidden", tab !== "events");
+  $("alerts-rules-pane").classList.toggle("hidden", tab !== "rules");
+}
+
+function resetRuleForm() {
+  state.editingRuleId = null;
+  $("rule-form-title").textContent = "Create Watchlist Rule";
+  $("btn-save-rule").textContent = "Add Rule";
+  $("btn-cancel-rule-edit").classList.add("hidden");
+  $("rule-id").value = "";
+  $("rule-name").value = "";
+  $("rule-vendors").value = "";
+  $("rule-keywords").value = "";
+  $("rule-vectors").value = "";
+  $("rule-actors").value = "";
+  $("rule-min-cvss").value = "";
+  $("rule-min-epss").value = "";
+  $("rule-min-priority").value = "";
+  $("rule-webhook").value = "";
+  $("rule-kev-only").checked = false;
+  $("rule-enabled").checked = true;
+}
+
+function populateRuleForm(rule) {
+  state.editingRuleId = rule.id;
+  $("rule-form-title").textContent = `Edit Rule #${rule.id}`;
+  $("btn-save-rule").textContent = "Save Rule";
+  $("btn-cancel-rule-edit").classList.remove("hidden");
+  $("rule-id").value = String(rule.id);
+  $("rule-name").value = rule.name;
+  $("rule-vendors").value = (rule.vendors || []).join(", ");
+  $("rule-keywords").value = (rule.keywords || []).join(", ");
+  $("rule-vectors").value = (rule.attack_vectors || []).join(", ");
+  $("rule-actors").value = (rule.threat_actors || []).join(", ");
+  $("rule-min-cvss").value = rule.min_cvss ?? "";
+  $("rule-min-epss").value = rule.min_epss ?? "";
+  $("rule-min-priority").value = rule.min_priority ?? "";
+  $("rule-webhook").value = rule.webhook_url || "";
+  $("rule-kev-only").checked = Boolean(rule.kev_only);
+  $("rule-enabled").checked = Boolean(rule.enabled);
+}
+
+function renderAlertsUI() {
+  const unreadCount = state.alertEvents.filter((e) => !e.acknowledged).length;
+  $("tab-alerts-count").textContent = String(unreadCount);
+  $("tab-rules-count").textContent = String(state.alertRules.length);
+
+  // Events list
+  const eventsPane = $("alerts-events-pane");
+  if (!state.alertEvents.length) {
+    eventsPane.innerHTML = `<div class="empty-state"><h3>No Triggered Watchlist Alerts</h3><p>Add custom watchlist rules or click "Load Starter Rules" to start matching high-signal threats.</p></div>`;
+  } else {
+    eventsPane.innerHTML = state.alertEvents
+      .map((e) => {
+        const reasons = (e.matched_reasons || [])
+          .map((r) => `<span class="pill">${escapeHtml(r)}</span>`)
+          .join("");
+        const cves = (e.cves || [])
+          .slice(0, 4)
+          .map((c) => `<span class="pill pill-cve">${escapeHtml(c)}</span>`)
+          .join("");
+        return `
+          <div class="alert-event-card ${e.acknowledged ? "acked" : ""}">
+            <div class="alert-event-body">
+              <div class="cluster-kicker">
+                <span class="tier-badge ${escapeHtml(e.severity_tier)}">${escapeHtml(e.severity_tier.toUpperCase())} • ${Math.round(e.priority_score)}</span>
+                <span class="alert-rule-label">${escapeHtml(e.rule_name)}</span>
+                ${e.has_kev ? `<span class="kev-pill">CISA KEV</span>` : ""}
+                <span class="muted-text">${relativeTime(e.created_at)}</span>
+              </div>
+              <div style="font-weight:600;font-size:14px">${escapeHtml(e.cluster_title)}</div>
+              <div class="entity-row">${cves}${reasons}</div>
+            </div>
+            <div class="alert-event-actions">
+              ${
+                e.cluster_id
+                  ? `<button class="btn btn-secondary btn-sm" data-alert-inspect="${e.cluster_id}" type="button">Inspect</button>`
+                  : ""
+              }
+              ${
+                !e.acknowledged
+                  ? `<button class="btn btn-ghost btn-sm" data-alert-ack="${e.id}" type="button">Ack</button>`
+                  : `<span class="mono-meta" style="text-align:center">Acked</span>`
+              }
+            </div>
+          </div>`;
+      })
+      .join("");
+
+    eventsPane.querySelectorAll("button[data-alert-inspect]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        closeAlertsModal();
+        openClusterDrawer(Number(btn.dataset.alertInspect));
+      });
+    });
+    eventsPane.querySelectorAll("button[data-alert-ack]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        await apiFetch(`/api/alerts/events/${btn.dataset.alertAck}/ack`, { method: "POST" });
+        await loadAll();
+      });
+    });
+  }
+
+  // Rules table
+  const rulesWrap = $("rules-table-wrap");
+  if (!state.alertRules.length) {
+    rulesWrap.innerHTML = `<div style="padding:22px;text-align:center" class="muted-text">No custom watchlist rules yet. Create one on the left or click "Load Starter Rules".</div>`;
+  } else {
+    rulesWrap.innerHTML = `
+      <table class="sources-table">
+        <thead>
+          <tr>
+            <th>Rule</th>
+            <th>Criteria</th>
+            <th>Hits</th>
+            <th style="text-align:right">Actions</th>
+          </tr>
+        </thead>
+        <tbody>
+          ${state.alertRules
+            .map((r) => {
+              const crits = [];
+              if (r.kev_only) crits.push("KEV Only");
+              if (r.min_cvss != null) crits.push(`CVSS >= ${r.min_cvss}`);
+              if (r.min_epss != null) crits.push(`EPSS >= ${Math.round(r.min_epss * 100)}%`);
+              if (r.min_priority != null) crits.push(`Score >= ${r.min_priority}`);
+              if (r.vendors?.length) crits.push(`Vendors: ${r.vendors.join(", ")}`);
+              if (r.keywords?.length) crits.push(`KW: ${r.keywords.join(", ")}`);
+              if (r.attack_vectors?.length) crits.push(`Vec: ${r.attack_vectors.join(", ")}`);
+              if (r.threat_actors?.length) crits.push(`Actors: ${r.threat_actors.join(", ")}`);
+              return `
+                <tr style="${r.enabled ? "" : "opacity:0.52"}">
+                  <td>
+                    <strong>${escapeHtml(r.name)}</strong>
+                    ${r.webhook_url ? `<div class="mono-meta">Webhook configured</div>` : ""}
+                  </td>
+                  <td style="font-size:11.5px;color:var(--text-secondary)">${escapeHtml(crits.join(" · ") || "All clusters")}</td>
+                  <td class="mono-meta">${r.trigger_count}</td>
+                  <td>
+                    <div class="row-actions">
+                      <button class="btn btn-ghost btn-sm" data-rule-action="toggle" data-id="${r.id}" type="button">${r.enabled ? "Disable" : "Enable"}</button>
+                      <button class="btn btn-secondary btn-sm" data-rule-action="edit" data-id="${r.id}" type="button">Edit</button>
+                      <button class="btn btn-danger btn-sm" data-rule-action="delete" data-id="${r.id}" type="button">Remove</button>
+                    </div>
+                  </td>
+                </tr>`;
+            })
+            .join("")}
+        </tbody>
+      </table>`;
+
+    rulesWrap.querySelectorAll("button[data-rule-action]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const id = Number(btn.dataset.id);
+        const action = btn.dataset.ruleAction;
+        const rule = state.alertRules.find((x) => x.id === id);
+        if (!rule) return;
+        if (action === "edit") {
+          populateRuleForm(rule);
+        } else if (action === "toggle") {
+          await apiFetch(`/api/alerts/rules/${id}`, {
+            method: "PUT",
+            body: JSON.stringify({ enabled: !rule.enabled }),
+          });
+          await loadAll();
+        } else if (action === "delete") {
+          await apiFetch(`/api/alerts/rules/${id}`, { method: "DELETE" });
+          if (state.editingRuleId === id) resetRuleForm();
+          await loadAll();
+          showBanner(`Removed watchlist rule "${rule.name}".`);
+        }
+      });
+    });
+  }
+}
+
+async function handleRuleSubmit(e) {
+  e.preventDefault();
+  const splitCsv = (val) =>
+    val
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+  const numOrNull = (val) => (val === "" ? null : parseFloat(val));
+
+  const payload = {
+    name: $("rule-name").value.trim(),
+    vendors: splitCsv($("rule-vendors").value),
+    keywords: splitCsv($("rule-keywords").value),
+    attack_vectors: splitCsv($("rule-vectors").value),
+    threat_actors: splitCsv($("rule-actors").value),
+    min_cvss: numOrNull($("rule-min-cvss").value),
+    min_epss: numOrNull($("rule-min-epss").value),
+    min_priority: numOrNull($("rule-min-priority").value),
+    webhook_url: $("rule-webhook").value.trim() || null,
+    kev_only: $("rule-kev-only").checked,
+    enabled: $("rule-enabled").checked,
+  };
+
+  try {
+    if (state.editingRuleId) {
+      await apiFetch(`/api/alerts/rules/${state.editingRuleId}`, {
+        method: "PUT",
+        body: JSON.stringify(payload),
+      });
+      showBanner(`Updated watchlist rule "${payload.name}".`);
+    } else {
+      await apiFetch("/api/alerts/rules", {
+        method: "POST",
+        body: JSON.stringify(payload),
+      });
+      showBanner(`Created watchlist rule "${payload.name}" and evaluated clusters.`);
+    }
+    resetRuleForm();
+    await loadAll();
+  } catch (err) {
+    showBanner(err.message, true);
+  }
+}
+
+function closeSourcesModal() {
+  $("sources-modal").classList.add("hidden");
+  resetSourceForm();
+}
+
+function resetSourceForm() {
+  state.editingSourceId = null;
+  $("source-form-title").textContent = "Add New Source";
+  $("btn-save-source").textContent = "Add Source";
+  $("btn-cancel-edit").classList.add("hidden");
+  $("src-id").value = "";
+  $("src-name").value = "";
+  $("src-url").value = "";
+  $("src-category").value = "news";
+  $("src-feed-type").value = "rss";
+  $("src-weight").value = "1.1";
+  $("src-interval").value = "60";
+  $("src-tags").value = "";
+  $("src-enabled").checked = true;
+  $("feed-test-result").textContent = "";
+  $("feed-test-result").className = "helper-text";
+}
+
+function populateSourceForm(src) {
+  state.editingSourceId = src.id;
+  $("source-form-title").textContent = `Edit Source #${src.id}`;
+  $("btn-save-source").textContent = "Save Changes";
+  $("btn-cancel-edit").classList.remove("hidden");
+  $("src-id").value = String(src.id);
+  $("src-name").value = src.name;
+  $("src-url").value = src.url;
+  $("src-category").value = src.category;
+  $("src-feed-type").value = src.feed_type;
+  $("src-weight").value = String(src.trust_weight);
+  $("src-interval").value = String(src.poll_interval_minutes);
+  $("src-tags").value = (src.tags || []).join(", ");
+  $("src-enabled").checked = Boolean(src.enabled);
+}
+
+function renderSourcesTable() {
+  const wrap = $("sources-table-wrap");
+  const filterText = ($("sources-filter-input")?.value || "").trim().toLowerCase();
+  const filtered = state.sources.filter((s) => {
+    if (!filterText) return true;
+    return (
+      s.name.toLowerCase().includes(filterText) ||
+      s.url.toLowerCase().includes(filterText) ||
+      s.category.toLowerCase().includes(filterText) ||
+      (CATEGORY_LABELS[s.category] || "").toLowerCase().includes(filterText)
+    );
+  });
+
+  if (!filtered.length) {
+    wrap.innerHTML = `<div style="padding:20px;text-align:center" class="muted-text">No sources match your filter.</div>`;
+    return;
+  }
+
+  wrap.innerHTML = `
+    <table class="sources-table">
+      <thead>
+        <tr>
+          <th>Source</th>
+          <th>Category</th>
+          <th>Weight</th>
+          <th>Items</th>
+          <th style="text-align:right">Actions</th>
+        </tr>
+      </thead>
+      <tbody>
+        ${filtered
+          .map((s) => {
+            const dotClass = s.last_status === "ok" ? "ok" : s.last_status === "error" ? "error" : "";
+            const statusTitle = s.last_error ? `Error: ${s.last_error}` : s.last_fetched_at ? `Synced ${relativeTime(s.last_fetched_at)}` : "Not fetched yet";
+            const safeUrl = /^https?:\/\//i.test(String(s.url || "").trim()) ? String(s.url).trim() : "";
+            const urlHtml = safeUrl
+              ? `<a class="source-url-cell source-url-link" href="${escapeHtml(safeUrl)}" target="_blank" rel="noopener noreferrer" title="Open feed: ${escapeHtml(safeUrl)}">${escapeHtml(safeUrl)}</a>`
+              : `<div class="source-url-cell" title="${escapeHtml(s.url)}">${escapeHtml(s.url)}</div>`;
+            return `
+              <tr style="${s.enabled ? "" : "opacity:0.52"}">
+                <td>
+                  <div title="${escapeHtml(statusTitle)}">
+                    <span class="status-dot ${dotClass}"></span>
+                    <strong>${escapeHtml(s.name)}</strong>
+                  </div>
+                  ${urlHtml}
+                </td>
+                <td>${escapeHtml(CATEGORY_LABELS[s.category] || s.category)}</td>
+                <td class="mono-meta">${Number(s.trust_weight).toFixed(2)}</td>
+                <td class="mono-meta">${s.article_count}</td>
+                <td>
+                  <div class="row-actions">
+                    <button class="btn btn-ghost btn-sm" data-action="toggle" data-id="${s.id}" type="button">${s.enabled ? "Disable" : "Enable"}</button>
+                    <button class="btn btn-secondary btn-sm" data-action="edit" data-id="${s.id}" type="button">Edit</button>
+                    <button class="btn btn-danger btn-sm" data-action="delete" data-id="${s.id}" type="button">Remove</button>
+                  </div>
+                </td>
+              </tr>`;
+          })
+          .join("")}
+      </tbody>
+    </table>`;
+
+  wrap.querySelectorAll("button[data-action]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const id = Number(btn.dataset.id);
+      const action = btn.dataset.action;
+      const src = state.sources.find((x) => x.id === id);
+      if (!src) return;
+
+      if (action === "edit") {
+        populateSourceForm(src);
+      } else if (action === "toggle") {
+        await apiFetch(`/api/sources/${id}`, {
+          method: "PUT",
+          body: JSON.stringify({ enabled: !src.enabled }),
+        });
+        await loadAll();
+        showBanner(`${src.enabled ? "Disabled" : "Enabled"} source "${src.name}".`);
+      } else if (action === "delete") {
+        await apiFetch(`/api/sources/${id}`, { method: "DELETE" });
+        if (state.editingSourceId === id) resetSourceForm();
+        await loadAll();
+        showBanner(`Removed source "${src.name}".`);
+      }
+    });
+  });
+}
+
+async function handleSourceSubmit(e) {
+  e.preventDefault();
+  const payload = {
+    name: $("src-name").value.trim(),
+    url: $("src-url").value.trim(),
+    category: $("src-category").value,
+    feed_type: $("src-feed-type").value,
+    trust_weight: parseFloat($("src-weight").value) || 1.0,
+    poll_interval_minutes: parseInt($("src-interval").value, 10) || 60,
+    tags: $("src-tags")
+      .value.split(",")
+      .map((t) => t.trim())
+      .filter(Boolean),
+    enabled: $("src-enabled").checked,
+  };
+
+  try {
+    if (state.editingSourceId) {
+      await apiFetch(`/api/sources/${state.editingSourceId}`, {
+        method: "PUT",
+        body: JSON.stringify(payload),
+      });
+      showBanner(`Updated source "${payload.name}".`);
+    } else {
+      await apiFetch("/api/sources", {
+        method: "POST",
+        body: JSON.stringify(payload),
+      });
+      showBanner(`Added source "${payload.name}".`);
+    }
+    resetSourceForm();
+    await loadAll();
+  } catch (err) {
+    showBanner(err.message, true);
+  }
+}
+
+async function handleTestFeed() {
+  const url = $("src-url").value.trim();
+  const feed_type = $("src-feed-type").value;
+  const out = $("feed-test-result");
+  if (!url) {
+    out.textContent = "Enter a feed URL first.";
+    out.className = "helper-text err";
+    return;
+  }
+  out.textContent = "Testing feed...";
+  out.className = "helper-text";
+  try {
+    const res = await apiFetch("/api/sources/test", {
+      method: "POST",
+      body: JSON.stringify({ url, feed_type }),
+    });
+    if (res.ok) {
+      out.textContent = `OK: "${res.title || "Feed"}" (${res.entry_count} entries parsed)`;
+      out.className = "helper-text ok";
+      if (!$("src-name").value.trim() && res.title) {
+        $("src-name").value = res.title;
+      }
+    } else {
+      out.textContent = `Feed check failed: ${res.error}`;
+      out.className = "helper-text err";
+    }
+  } catch (err) {
+    out.textContent = `Feed check failed: ${err.message}`;
+    out.className = "helper-text err";
+  }
+}
+
+/* ---- Ingest, Demo Seed, Briefing ---- */
+
+async function handleIngest() {
+  const btn = $("btn-ingest");
+  btn.disabled = true;
+  btn.textContent = "Syncing...";
+  try {
+    const res = await apiFetch("/api/ingest", { method: "POST", body: JSON.stringify({}) });
+    await loadAll();
+    const failedNote = res.sources_failed ? ` (${res.sources_failed} unreachable)` : "";
+    showBanner(
+      `Sync complete in ${res.duration_seconds}s: ${res.sources_succeeded}/${res.sources_processed} feeds ok${failedNote}, ${res.new_articles} new items, ${res.cves_enriched} CVEs enriched, ${res.clusters_built} clusters.`,
+      res.sources_succeeded === 0 && res.sources_failed > 0
+    );
+  } catch (err) {
+    showBanner(`Ingestion error: ${err.message}`, true);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "Refresh Feeds";
+  }
+}
+
+async function handleSeedDemo() {
+  try {
+    const res = await apiFetch("/api/demo/seed", { method: "POST" });
+    await loadAll();
+    showBanner(
+      `Loaded sample CTI intelligence: ${res.articles_seeded} new items, ${res.cves_seeded} enriched CVEs, ${res.clusters_built} correlated clusters.`
+    );
+  } catch (err) {
+    showBanner(`Failed to seed sample data: ${err.message}`, true);
+  }
+}
+
+function fmtDelta(n) {
+  if (n > 0) return `+${n}`;
+  return String(n);
+}
+
+function renderDigestAnalytics(analytics) {
+  const panel = $("digest-analytics-panel");
+  if (!analytics) {
+    panel.innerHTML = "";
+    return;
+  }
+  $("digest-subtitle").textContent = analytics.subtitle || "";
+
+  const deltaClass = (n) => (n > 0 ? "delta-up" : n < 0 ? "delta-down" : "delta-flat");
+  const maxVec = Math.max(1, ...(analytics.trending_vectors || []).map((v) => v.current_count));
+
+  const vectorsHtml = (analytics.trending_vectors || []).length
+    ? analytics.trending_vectors
+        .slice(0, 5)
+        .map((v) => {
+          const pct = Math.round((v.current_count / maxVec) * 100);
+          return `
+            <div class="trend-bar-row">
+              <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${escapeHtml(v.name)}">${escapeHtml(v.name)}</span>
+              <div class="trend-bar-track"><div class="trend-bar-fill" style="width:${pct}%"></div></div>
+              <span class="trend-pill ${escapeHtml(v.direction)}">${v.current_count} · ${escapeHtml(v.direction.toUpperCase())} ${fmtDelta(v.delta)}</span>
+            </div>`;
+        })
+        .join("")
+    : `<div class="muted-text" style="font-size:12px">No attack vector activity in this window.</div>`;
+
+  const highlightsHtml = (analytics.highlights || []).length
+    ? `<ul class="digest-highlights">${analytics.highlights
+        .slice(0, 4)
+        .map((h) => `<li>${escapeHtml(h)}</li>`)
+        .join("")}</ul>`
+    : "";
+
+  const vendorPills = (analytics.trending_vendors || [])
+    .slice(0, 5)
+    .map((v) => `<span class="pill">${escapeHtml(v.name)} (${v.current_count})</span>`)
+    .join("");
+  const actorPills = (analytics.trending_actors || [])
+    .slice(0, 4)
+    .map((a) => `<span class="pill pill-actor">${escapeHtml(a.name)} (${a.current_count})</span>`)
+    .join("");
+
+  panel.innerHTML = `
+    <div class="digest-kpi-col">
+      <div class="digest-kpi-grid">
+        <div class="digest-kpi-card">
+          <span class="metric-label">Clusters</span>
+          <span class="digest-kpi-val">${analytics.current_clusters}</span>
+          <span class="digest-kpi-delta ${deltaClass(analytics.cluster_delta)}">${fmtDelta(analytics.cluster_delta)} vs prior</span>
+        </div>
+        <div class="digest-kpi-card">
+          <span class="metric-label">Critical</span>
+          <span class="digest-kpi-val" style="color:var(--crit)">${analytics.current_critical}</span>
+          <span class="digest-kpi-delta ${deltaClass(analytics.critical_delta)}">${fmtDelta(analytics.critical_delta)} vs prior</span>
+        </div>
+        <div class="digest-kpi-card">
+          <span class="metric-label">CISA KEV</span>
+          <span class="digest-kpi-val" style="color:var(--high)">${analytics.current_kev}</span>
+          <span class="digest-kpi-delta ${deltaClass(analytics.kev_delta)}">${fmtDelta(analytics.kev_delta)} vs prior</span>
+        </div>
+        <div class="digest-kpi-card">
+          <span class="metric-label">Articles</span>
+          <span class="digest-kpi-val">${analytics.current_articles}</span>
+          <span class="digest-kpi-delta ${deltaClass(analytics.article_delta)}">${fmtDelta(analytics.article_delta)} vs prior</span>
+        </div>
+      </div>
+      ${highlightsHtml}
+    </div>
+
+    <div class="trend-panel">
+      <h3 class="trend-panel-title">Attack Vector Momentum (vs prior ${analytics.window_hours}h)</h3>
+      ${vectorsHtml}
+      ${
+        vendorPills || actorPills
+          ? `<div class="entity-row" style="margin-top:4px">${actorPills}${vendorPills}</div>`
+          : ""
+      }
+    </div>
+  `;
+}
+
+async function generateBriefingNow() {
+  const cadence = state.digestCadence || "trend_3d";
+  const view = $("brief-view").value;
+  const apiFormat = view === "email_preview" ? "html" : view;
+  const params = new URLSearchParams({
+    format: apiFormat,
+    min_score: String(parseFloat($("brief-min-score").value) || 0),
+    kev_only: $("brief-kev-only").checked ? "true" : "false",
+    limit: "20",
+  });
+
+  $("briefing-output").textContent = "Generating digest...";
+  try {
+    const res = await apiFetch(`/api/digests/${cadence}?${params.toString()}`);
+    state.lastBriefing = { ...res, view };
+    renderDigestAnalytics(res.analytics);
+
+    const preEl = $("briefing-output");
+    const iframeEl = $("briefing-html-preview");
+    if (view === "email_preview") {
+      preEl.classList.add("hidden");
+      iframeEl.classList.remove("hidden");
+      iframeEl.srcdoc = res.html_content || res.content;
+    } else {
+      iframeEl.classList.add("hidden");
+      preEl.classList.remove("hidden");
+      preEl.textContent = res.content;
+    }
+  } catch (err) {
+    $("briefing-html-preview").classList.add("hidden");
+    $("briefing-output").classList.remove("hidden");
+    $("briefing-output").textContent = `Error: ${err.message}`;
+  }
+}
+
+function getCurrentTheme() {
+  const attr = document.documentElement.getAttribute("data-theme");
+  if (attr === "light" || attr === "dark") return attr;
+  try {
+    const saved = localStorage.getItem("astic_theme");
+    if (saved === "light" || saved === "dark") return saved;
+  } catch {
+    // ignore storage errors
+  }
+  return "dark";
+}
+
+function applyTheme(theme, persist = true) {
+  const next = theme === "light" ? "light" : "dark";
+  document.documentElement.setAttribute("data-theme", next);
+  if (persist) {
+    try {
+      localStorage.setItem("astic_theme", next);
+    } catch {
+      // ignore storage errors
+    }
+  }
+  const label = next === "dark" ? "Switch to Light Mode" : "Switch to Dark Mode";
+  document.querySelectorAll("[data-theme-toggle]").forEach((btn) => {
+    btn.setAttribute("aria-label", label);
+    btn.setAttribute("title", label);
+    btn.setAttribute("aria-pressed", String(next === "dark"));
+  });
+}
+
+function initThemeToggle() {
+  applyTheme(getCurrentTheme(), false);
+  document.querySelectorAll("[data-theme-toggle]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const next = getCurrentTheme() === "dark" ? "light" : "dark";
+      applyTheme(next, true);
+    });
+  });
+}
+
+function wireEvents() {
+  initThemeToggle();
+  let searchTimer = null;
+  $("search-input").addEventListener("input", (e) => {
+    clearTimeout(searchTimer);
+    searchTimer = setTimeout(() => {
+      state.filters.search = e.target.value;
+      loadClusters();
+    }, 180);
+  });
+
+  $("filter-kev").addEventListener("change", (e) => {
+    state.filters.kev_only = e.target.checked;
+    loadClusters();
+  });
+  $("filter-cvss").addEventListener("change", (e) => {
+    state.filters.min_cvss = e.target.value;
+    loadClusters();
+  });
+  $("filter-epss").addEventListener("change", (e) => {
+    state.filters.min_epss = e.target.value;
+    loadClusters();
+  });
+  $("filter-maturity").addEventListener("change", (e) => {
+    state.filters.exploit_maturity = e.target.value;
+    loadClusters();
+  });
+  $("sort-select").addEventListener("change", (e) => {
+    state.filters.sort = e.target.value;
+    loadClusters();
+  });
+
+  $("btn-clear-filters").addEventListener("click", () => {
+    state.filters = {
+      search: "",
+      category: "",
+      attack_vector: "",
+      kev_only: false,
+      min_cvss: "",
+      min_epss: "",
+      exploit_maturity: "",
+      sort: "priority",
+    };
+    $("search-input").value = "";
+    $("filter-kev").checked = false;
+    $("filter-cvss").value = "";
+    $("filter-epss").value = "";
+    $("filter-maturity").value = "";
+    $("sort-select").value = "priority";
+    renderSidebarFilters();
+    loadClusters();
+  });
+
+  $("btn-ingest").addEventListener("click", handleIngest);
+  $("btn-seed-demo").addEventListener("click", handleSeedDemo);
+  $("btn-sources").addEventListener("click", openSourcesModal);
+  $("btn-close-sources").addEventListener("click", closeSourcesModal);
+  $("btn-cancel-edit").addEventListener("click", resetSourceForm);
+  $("source-form").addEventListener("submit", handleSourceSubmit);
+  $("btn-test-feed").addEventListener("click", handleTestFeed);
+  $("sources-filter-input").addEventListener("input", renderSourcesTable);
+  $("btn-reset-defaults").addEventListener("click", async () => {
+    const res = await apiFetch("/api/sources/reset-defaults", { method: "POST" });
+    await loadAll();
+    showBanner(`Restored ${res.added} missing default feeds.`);
+  });
+
+  state.digestCadence = "trend_3d";
+  document.querySelectorAll(".seg-tab[data-cadence]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.digestCadence = btn.dataset.cadence;
+      document.querySelectorAll(".seg-tab[data-cadence]").forEach((b) =>
+        b.classList.toggle("active", b === btn)
+      );
+      generateBriefingNow();
+    });
+  });
+
+  $("btn-briefing").addEventListener("click", () => {
+    $("briefing-modal").classList.remove("hidden");
+    generateBriefingNow();
+  });
+  $("btn-close-briefing").addEventListener("click", () => $("briefing-modal").classList.add("hidden"));
+  $("brief-view").addEventListener("change", generateBriefingNow);
+  $("brief-min-score").addEventListener("change", generateBriefingNow);
+  $("brief-kev-only").addEventListener("change", generateBriefingNow);
+
+  $("btn-copy-briefing").addEventListener("click", async () => {
+    if (!state.lastBriefing) return;
+    const text =
+      state.lastBriefing.view === "email_preview"
+        ? state.lastBriefing.html_content || state.lastBriefing.content
+        : state.lastBriefing.content;
+    await navigator.clipboard.writeText(text);
+    showBanner(`Copied ${state.lastBriefing.title} (${state.lastBriefing.view}) to clipboard.`);
+  });
+  $("btn-download-briefing").addEventListener("click", () => {
+    if (!state.lastBriefing) return;
+    const view = state.lastBriefing.view;
+    const ext = view === "json" ? "json" : view === "markdown" ? "md" : "html";
+    const text =
+      view === "email_preview"
+        ? state.lastBriefing.html_content || state.lastBriefing.content
+        : state.lastBriefing.content;
+    const blob = new Blob([text], { type: "text/plain;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `astic-${state.lastBriefing.cadence}-${new Date().toISOString().slice(0, 10)}.${ext}`;
+    a.click();
+    URL.revokeObjectURL(url);
+  });
+
+  $("btn-download-misp").addEventListener("click", () => {
+    const cadenceHours = { daily: 24, trend_3d: 72, weekly: 168 };
+    const hours = cadenceHours[state.digestCadence] || 72;
+    const minScore = parseFloat($("brief-min-score").value) || 0;
+    const kevOnly = $("brief-kev-only").checked ? "true" : "false";
+    downloadMispUrl(
+      `/api/export/misp?hours=${hours}&min_score=${minScore}&kev_only=${kevOnly}&download=true`,
+      `astic-misp-${state.digestCadence}.json`
+    );
+    showBanner(`Downloading MISP 2.4+ JSON bundle (${state.digestCadence}).`);
+  });
+
+  $("btn-drawer-misp").addEventListener("click", () => {
+    if (!state.selectedClusterId) return;
+    downloadMispUrl(
+      `/api/export/misp?cluster_id=${state.selectedClusterId}&download=true`,
+      `astic-misp-cluster-${state.selectedClusterId}.json`
+    );
+    showBanner(`Exported cluster #${state.selectedClusterId} as MISP Event JSON.`);
+  });
+
+  $("btn-scheduler-toggle").addEventListener("click", async () => {
+    const endpoint = state.scheduler?.running ? "/api/scheduler/stop" : "/api/scheduler/start";
+    state.scheduler = await apiFetch(endpoint, { method: "POST" });
+    renderSchedulerBar();
+    showBanner(
+      state.scheduler.running ? "Background polling resumed." : "Background polling paused."
+    );
+  });
+
+  $("btn-scheduler-run").addEventListener("click", async () => {
+    const btn = $("btn-scheduler-run");
+    btn.disabled = true;
+    btn.textContent = "Polling...";
+    try {
+      const res = await apiFetch("/api/scheduler/run-due", { method: "POST" });
+      await Promise.all([loadAll(), loadScheduler()]);
+      showBanner(res.summary || "Scheduled poll finished.");
+    } catch (err) {
+      showBanner(err.message, true);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "Poll Due Feeds";
+    }
+  });
+
+  $("btn-alerts").addEventListener("click", openAlertsModal);
+  $("btn-close-alerts").addEventListener("click", closeAlertsModal);
+  $("btn-cancel-rule-edit").addEventListener("click", resetRuleForm);
+  $("rule-form").addEventListener("submit", handleRuleSubmit);
+  document.querySelectorAll(".seg-tab[data-alerts-tab]").forEach((btn) => {
+    btn.addEventListener("click", () => switchAlertsTab(btn.dataset.alertsTab));
+  });
+  $("btn-eval-rules").addEventListener("click", async () => {
+    const res = await apiFetch("/api/alerts/evaluate", {
+      method: "POST",
+      body: JSON.stringify({ notify: false }),
+    });
+    await loadAll();
+    showBanner(`Evaluated ${res.rules_evaluated} rule(s): ${res.new_alerts} new alert(s).`);
+  });
+  $("btn-ack-all").addEventListener("click", async () => {
+    const res = await apiFetch("/api/alerts/events/ack-all", { method: "POST" });
+    await loadAll();
+    showBanner(`Acknowledged ${res.acknowledged_count} alert(s).`);
+  });
+  $("btn-seed-rules").addEventListener("click", async () => {
+    const res = await apiFetch("/api/alerts/rules/seed-starters", { method: "POST" });
+    await loadAll();
+    showBanner(`Added ${res.rules_added} starter rule(s); ${res.new_alerts} new alert(s).`);
+  });
+
+  /* ---- Auth Screen & Security Center Event Wiring ---- */
+
+  $("tab-auth-login").addEventListener("click", () => setAuthMode("login"));
+  $("tab-auth-register").addEventListener("click", () => setAuthMode("register"));
+  $("auth-form").addEventListener("submit", handleAuthSubmit);
+  $("auth-mfa-form").addEventListener("submit", handleMfaLoginVerify);
+  $("btn-mfa-back").addEventListener("click", () => {
+    state.mfaChallengeToken = null;
+    $("auth-mfa-view").classList.add("hidden");
+    $("auth-primary-view").classList.remove("hidden");
+    setAuthError("");
+  });
+
+  $("btn-account").addEventListener("click", openSecurityModal);
+  $("btn-close-security").addEventListener("click", closeSecurityModal);
+  $("btn-logout").addEventListener("click", handleLogout);
+
+  document.querySelectorAll(".seg-tab[data-sec-tab]").forEach((btn) => {
+    btn.addEventListener("click", () => switchSecurityTab(btn.dataset.secTab));
+  });
+
+  $("btn-mfa-start").addEventListener("click", handleStartMfaSetup);
+  $("btn-copy-mfa-secret").addEventListener("click", async () => {
+    await navigator.clipboard.writeText($("mfa-secret-display").value);
+    showBanner("Copied TOTP secret to clipboard.");
+  });
+  $("mfa-verify-setup-form").addEventListener("submit", handleVerifyMfaSetup);
+  $("btn-copy-recovery").addEventListener("click", async () => {
+    await navigator.clipboard.writeText(state.mfaRecoveryCodes.join("\n"));
+    showBanner("Copied backup recovery codes to clipboard.");
+  });
+  $("mfa-disable-form").addEventListener("submit", handleDisableMfa);
+  $("change-password-form").addEventListener("submit", handleChangePassword);
+  $("btn-revoke-other-sessions").addEventListener("click", async () => {
+    const res = await apiFetch("/api/auth/sessions/revoke-others", { method: "POST" });
+    await loadSessions();
+    showBanner(`Signed out ${res.revoked_count} other session(s).`);
+  });
+
+  $("btn-test-okta").addEventListener("click", handleTestOkta);
+  $("btn-copy-okta-redirect").addEventListener("click", async () => {
+    const val = $("okta-redirect-uri").value.trim() || `${window.location.origin}/api/auth/okta/callback`;
+    await navigator.clipboard.writeText(val);
+    showBanner("Copied Okta callback redirect URI.");
+  });
+  $("okta-config-form").addEventListener("submit", handleSaveOktaConfig);
+
+  $("btn-close-drawer").addEventListener("click", closeDrawer);
+  $("drawer-backdrop").addEventListener("click", closeDrawer);
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") {
+      closeDrawer();
+      closeSourcesModal();
+      closeAlertsModal();
+      closeSecurityModal();
+      $("briefing-modal").classList.add("hidden");
+    }
+  });
+}
+
+/* ---- Auth Gate & Security Center Logic ---- */
+
+function setAuthError(msg) {
+  const box = $("auth-error-box");
+  if (!msg) {
+    box.textContent = "";
+    box.classList.add("hidden");
+  } else {
+    box.textContent = msg;
+    box.classList.remove("hidden");
+  }
+}
+
+function setAuthMode(mode) {
+  state.authMode = mode;
+  const isRegister = mode === "register";
+  $("tab-auth-login").classList.toggle("active", !isRegister);
+  $("tab-auth-register").classList.toggle("active", isRegister);
+  $("auth-name-group").classList.toggle("hidden", !isRegister);
+  $("auth-name").required = isRegister;
+  $("auth-password").autocomplete = isRegister ? "new-password" : "current-password";
+  $("auth-password").placeholder = isRegister ? "Minimum 10 characters" : "Enter your password";
+  $("btn-auth-submit").textContent =
+    state.authProviders?.needs_bootstrap && isRegister
+      ? "Create Administrator Account"
+      : isRegister
+      ? "Create Account"
+      : "Sign In";
+  setAuthError("");
+}
+
+function showAuthGate(errorMsg = "") {
+  state.currentUser = null;
+  state.currentSession = null;
+  $("app").classList.add("hidden");
+  $("auth-screen").classList.remove("hidden");
+
+  const prov = state.authProviders;
+  if (prov) {
+    $("auth-bootstrap-note").classList.toggle("hidden", !prov.needs_bootstrap);
+    $("tab-auth-register").classList.toggle("hidden", !prov.needs_bootstrap && !prov.allow_registration);
+    if (prov.needs_bootstrap) {
+      setAuthMode("register");
+    } else {
+      setAuthMode("login");
+    }
+    $("okta-sso-section").classList.toggle("hidden", !prov.okta_enabled);
+    if (prov.okta_enabled && prov.okta_issuer) {
+      $("okta-issuer-hint").textContent = prov.okta_issuer;
+    }
+  }
+
+  if (state.mfaChallengeToken) {
+    $("auth-primary-view").classList.add("hidden");
+    $("auth-mfa-view").classList.remove("hidden");
+    $("auth-mfa-code").focus();
+  } else {
+    $("auth-mfa-view").classList.add("hidden");
+    $("auth-primary-view").classList.remove("hidden");
+  }
+  setAuthError(errorMsg);
+}
+
+function showAppShell() {
+  $("auth-screen").classList.add("hidden");
+  $("app").classList.remove("hidden");
+  renderAccountButton();
+}
+
+function renderAccountButton() {
+  const btn = $("btn-account");
+  const user = state.currentUser;
+  if (!user) {
+    btn.classList.add("hidden");
+    return;
+  }
+  btn.classList.remove("hidden");
+  $("account-label").textContent = user.display_name || user.email;
+  const dot = $("account-mfa-dot");
+  dot.className = `status-dot ${user.mfa_enabled || user.auth_provider === "okta" ? "ok" : ""}`;
+}
+
+async function handleAuthSubmit(e) {
+  e.preventDefault();
+  setAuthError("");
+  const email = $("auth-email").value.trim();
+  const password = $("auth-password").value;
+  const isRegister = state.authMode === "register";
+
+  try {
+    const endpoint = isRegister ? "/api/auth/register" : "/api/auth/login";
+    const body = isRegister
+      ? { email, display_name: $("auth-name").value.trim(), password }
+      : { email, password };
+    const res = await apiFetch(endpoint, { method: "POST", body: JSON.stringify(body) });
+
+    if (res.status === "mfa_required") {
+      state.mfaChallengeToken = res.mfa_challenge_token;
+      $("auth-primary-view").classList.add("hidden");
+      $("auth-mfa-view").classList.remove("hidden");
+      $("auth-mfa-code").value = "";
+      $("auth-mfa-code").focus();
+      return;
+    }
+
+    state.currentUser = res.user;
+    state.currentSession = res.session;
+    state.authProviders = await apiFetch("/api/auth/providers");
+    $("auth-password").value = "";
+    showAppShell();
+    await loadAll();
+    if (res.mfa_setup_recommended && !res.user.mfa_enabled) {
+      showBanner("Signed in. Enable TOTP MFA in Account & Security to protect your account.");
+    } else {
+      showBanner(`Signed in as ${res.user.display_name} (${res.user.role}).`);
+    }
+  } catch (err) {
+    setAuthError(err.message);
+  }
+}
+
+async function handleMfaLoginVerify(e) {
+  e.preventDefault();
+  setAuthError("");
+  const code = $("auth-mfa-code").value.trim();
+  try {
+    const res = await apiFetch("/api/auth/mfa/verify-login", {
+      method: "POST",
+      body: JSON.stringify({ challenge_token: state.mfaChallengeToken, code }),
+    });
+    state.mfaChallengeToken = null;
+    state.currentUser = res.user;
+    state.currentSession = res.session;
+    $("auth-mfa-code").value = "";
+    // Clean any ?mfa_challenge from URL
+    if (window.location.search) {
+      window.history.replaceState({}, document.title, "/");
+    }
+    showAppShell();
+    await loadAll();
+    showBanner(`MFA verified. Signed in as ${res.user.display_name}.`);
+  } catch (err) {
+    setAuthError(err.message);
+  }
+}
+
+async function handleLogout() {
+  await apiFetch("/api/auth/logout", { method: "POST" }).catch(() => {});
+  closeSecurityModal();
+  state.authProviders = await apiFetch("/api/auth/providers");
+  showAuthGate("");
+}
+
+function openSecurityModal() {
+  $("security-modal").classList.remove("hidden");
+  renderMfaPanel();
+  const isAdmin = state.currentUser?.role === "admin";
+  $("tab-btn-okta").classList.toggle("hidden", !isAdmin);
+  $("tab-btn-users").classList.toggle("hidden", !isAdmin);
+  switchSecurityTab("mfa");
+  loadSessions();
+  if (isAdmin) {
+    loadOktaConfig();
+    loadUsersAdmin();
+  }
+}
+
+function closeSecurityModal() {
+  $("security-modal").classList.add("hidden");
+}
+
+function switchSecurityTab(tab) {
+  state.secTab = tab;
+  document.querySelectorAll(".seg-tab[data-sec-tab]").forEach((b) =>
+    b.classList.toggle("active", b.dataset.secTab === tab)
+  );
+  for (const name of ["mfa", "sessions", "okta", "users"]) {
+    $(`sec-pane-${name}`).classList.toggle("hidden", name !== tab);
+  }
+}
+
+function renderMfaPanel() {
+  const u = state.currentUser;
+  if (!u) return;
+  $("security-user-summary").textContent =
+    `${u.display_name} (${u.email}) · Role: ${u.role.toUpperCase()} · Provider: ${u.auth_provider.toUpperCase()}`;
+
+  const statusBox = $("mfa-status-box");
+  if (u.mfa_enabled) {
+    statusBox.innerHTML = `<span class="status-dot ok"></span><strong>TOTP Authenticator MFA is ENABLED</strong>`;
+    $("mfa-enroll-start").classList.add("hidden");
+    $("mfa-enroll-verify").classList.add("hidden");
+    $("mfa-disable-form").classList.remove("hidden");
+    $("mfa-disable-pw-group").classList.toggle("hidden", u.auth_provider !== "local");
+  } else {
+    statusBox.innerHTML = `<span class="status-dot"></span><strong>TOTP MFA is not yet enrolled</strong>${
+      u.auth_provider === "okta" ? " (Okta IdP MFA applies on SSO sign-in)" : ""
+    }`;
+    $("mfa-enroll-start").classList.remove("hidden");
+    $("mfa-disable-form").classList.add("hidden");
+  }
+
+  $("change-password-form").classList.toggle("hidden", u.auth_provider !== "local");
+}
+
+async function handleStartMfaSetup() {
+  try {
+    const res = await apiFetch("/api/auth/mfa/setup", { method: "POST" });
+    $("mfa-secret-display").value = res.secret;
+    $("mfa-uri-display").value = res.otpauth_uri;
+    $("mfa-setup-code").value = "";
+    $("mfa-enroll-start").classList.add("hidden");
+    $("mfa-enroll-verify").classList.remove("hidden");
+    $("mfa-recovery-box").classList.add("hidden");
+  } catch (err) {
+    showBanner(err.message, true);
+  }
+}
+
+async function handleVerifyMfaSetup(e) {
+  e.preventDefault();
+  try {
+    const res = await apiFetch("/api/auth/mfa/verify-setup", {
+      method: "POST",
+      body: JSON.stringify({ code: $("mfa-setup-code").value.trim() }),
+    });
+    state.currentUser.mfa_enabled = true;
+    state.mfaRecoveryCodes = res.recovery_codes || [];
+    $("mfa-recovery-grid").innerHTML = state.mfaRecoveryCodes
+      .map((c) => `<div class="recovery-code">${escapeHtml(c)}</div>`)
+      .join("");
+    $("mfa-recovery-box").classList.remove("hidden");
+    renderAccountButton();
+    renderMfaPanel();
+    showBanner("Authenticator MFA enabled! Save your backup recovery codes.");
+  } catch (err) {
+    showBanner(err.message, true);
+  }
+}
+
+async function handleDisableMfa(e) {
+  e.preventDefault();
+  try {
+    await apiFetch("/api/auth/mfa/disable", {
+      method: "POST",
+      body: JSON.stringify({
+        password: $("mfa-disable-password").value || null,
+        code: $("mfa-disable-code").value.trim(),
+      }),
+    });
+    state.currentUser.mfa_enabled = false;
+    $("mfa-disable-password").value = "";
+    $("mfa-disable-code").value = "";
+    $("mfa-recovery-box").classList.add("hidden");
+    renderAccountButton();
+    renderMfaPanel();
+    showBanner("TOTP MFA has been disabled on your account.");
+  } catch (err) {
+    showBanner(err.message, true);
+  }
+}
+
+async function handleChangePassword(e) {
+  e.preventDefault();
+  try {
+    const res = await apiFetch("/api/auth/password", {
+      method: "POST",
+      body: JSON.stringify({
+        current_password: $("pw-current").value,
+        new_password: $("pw-new").value,
+      }),
+    });
+    $("pw-current").value = "";
+    $("pw-new").value = "";
+    await loadSessions();
+    showBanner(`Password updated (${res.other_sessions_revoked} other session(s) revoked).`);
+  } catch (err) {
+    showBanner(err.message, true);
+  }
+}
+
+async function loadSessions() {
+  try {
+    state.sessions = await apiFetch("/api/auth/sessions");
+    $("tab-sessions-count").textContent = String(state.sessions.length);
+    const wrap = $("sessions-table-wrap");
+    wrap.innerHTML = `
+      <table class="sources-table">
+        <thead>
+          <tr>
+            <th>Session</th>
+            <th>Auth Method</th>
+            <th>IP Address</th>
+            <th>Last Seen</th>
+            <th>Expires</th>
+            <th style="text-align:right">Action</th>
+          </tr>
+        </thead>
+        <tbody>
+          ${state.sessions
+            .map(
+              (s) => `
+            <tr>
+              <td>
+                <strong>${s.is_current ? "Current Session" : `Session #${s.id}`}</strong>
+                ${s.mfa_verified ? `<span class="pill" style="margin-left:6px;color:var(--low)">MFA</span>` : ""}
+                <div class="source-url-cell" title="${escapeHtml(s.user_agent || "")}">${escapeHtml(s.user_agent || "Unknown client")}</div>
+              </td>
+              <td class="mono-meta">${escapeHtml(s.auth_method)}</td>
+              <td class="mono-meta">${escapeHtml(s.ip_address || "—")}</td>
+              <td>${relativeTime(s.last_seen_at)}</td>
+              <td class="mono-meta">${escapeHtml(s.expires_at.slice(0, 16).replace("T", " "))}</td>
+              <td>
+                <div class="row-actions">
+                  ${
+                    s.is_current
+                      ? `<span class="mono-meta">Active</span>`
+                      : `<button class="btn btn-danger btn-sm" data-revoke-session="${s.id}" type="button">Revoke</button>`
+                  }
+                </div>
+              </td>
+            </tr>`
+            )
+            .join("")}
+        </tbody>
+      </table>`;
+
+    wrap.querySelectorAll("button[data-revoke-session]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        await apiFetch(`/api/auth/sessions/${btn.dataset.revokeSession}`, { method: "DELETE" });
+        await loadSessions();
+        showBanner("Session revoked.");
+      });
+    });
+  } catch {
+    // Ignore when auth disabled
+  }
+}
+
+async function loadOktaConfig() {
+  try {
+    const cfg = await apiFetch("/api/auth/okta/config");
+    state.oktaConfig = cfg;
+    $("okta-issuer").value = cfg.issuer || "";
+    $("okta-client-id").value = cfg.client_id || "";
+    $("okta-client-secret").value = "";
+    $("okta-client-secret").placeholder = cfg.has_client_secret
+      ? "Secret saved (enter new value to replace)"
+      : "Optional for PKCE public apps";
+    $("okta-redirect-uri").value = cfg.redirect_uri || `${window.location.origin}/api/auth/okta/callback`;
+    $("okta-admin-group").value = cfg.admin_group || "";
+    $("okta-domains").value = (cfg.allowed_domains || []).join(", ");
+    $("okta-scopes").value = cfg.scopes || "openid profile email groups";
+    $("okta-trust-mfa").checked = Boolean(cfg.trust_idp_mfa);
+  } catch {
+    // Non-admin or auth disabled
+  }
+}
+
+async function handleTestOkta() {
+  const issuer = $("okta-issuer").value.trim();
+  const out = $("okta-test-result");
+  if (!issuer) {
+    out.textContent = "Enter an Okta Issuer URL first.";
+    out.className = "helper-text err";
+    return;
+  }
+  out.textContent = "Checking Okta /.well-known/openid-configuration...";
+  out.className = "helper-text";
+  try {
+    const res = await apiFetch("/api/auth/okta/test", {
+      method: "POST",
+      body: JSON.stringify({ issuer }),
+    });
+    if (res.ok) {
+      out.textContent = `OK: Discovered ${res.authorization_endpoint}`;
+      out.className = "helper-text ok";
+    } else {
+      out.textContent = `Discovery failed: ${res.error}`;
+      out.className = "helper-text err";
+    }
+  } catch (err) {
+    out.textContent = `Discovery failed: ${err.message}`;
+    out.className = "helper-text err";
+  }
+}
+
+async function handleSaveOktaConfig(e) {
+  e.preventDefault();
+  const payload = {
+    issuer: $("okta-issuer").value.trim(),
+    client_id: $("okta-client-id").value.trim(),
+    redirect_uri: $("okta-redirect-uri").value.trim(),
+    admin_group: $("okta-admin-group").value.trim(),
+    scopes: $("okta-scopes").value.trim() || "openid profile email groups",
+    allowed_domains: $("okta-domains")
+      .value.split(",")
+      .map((s) => s.trim())
+      .filter(Boolean),
+    trust_idp_mfa: $("okta-trust-mfa").checked,
+  };
+  const secretInput = $("okta-client-secret").value.trim();
+  if (secretInput) {
+    payload.client_secret = secretInput;
+  }
+  try {
+    const updated = await apiFetch("/api/auth/okta/config", {
+      method: "PUT",
+      body: JSON.stringify(payload),
+    });
+    state.oktaConfig = updated;
+    state.authProviders = await apiFetch("/api/auth/providers");
+    showBanner(
+      updated.enabled
+        ? `Okta OIDC SSO saved and enabled (${updated.issuer}).`
+        : "Okta OIDC config saved (set Issuer and Client ID to enable SSO)."
+    );
+  } catch (err) {
+    showBanner(err.message, true);
+  }
+}
+
+async function loadUsersAdmin() {
+  try {
+    state.users = await apiFetch("/api/auth/users");
+    const wrap = $("users-table-wrap");
+    wrap.innerHTML = `
+      <table class="sources-table">
+        <thead>
+          <tr>
+            <th>User</th>
+            <th>Role</th>
+            <th>Provider</th>
+            <th>MFA</th>
+            <th>Last Login</th>
+            <th style="text-align:right">Actions</th>
+          </tr>
+        </thead>
+        <tbody>
+          ${state.users
+            .map(
+              (u) => `
+            <tr style="${u.is_active ? "" : "opacity:0.5"}">
+              <td>
+                <strong>${escapeHtml(u.display_name)}</strong>
+                <div class="source-url-cell">${escapeHtml(u.email)}</div>
+              </td>
+              <td class="mono-meta">${escapeHtml(u.role.toUpperCase())}</td>
+              <td class="mono-meta">${escapeHtml(u.auth_provider.toUpperCase())}</td>
+              <td class="mono-meta">${u.mfa_enabled ? "ON" : "OFF"}</td>
+              <td>${relativeTime(u.last_login_at)}</td>
+              <td>
+                <div class="row-actions">
+                  ${
+                    u.mfa_enabled
+                      ? `<button class="btn btn-secondary btn-sm" data-user-reset-mfa="${u.id}" type="button">Reset MFA</button>`
+                      : ""
+                  }
+                  ${
+                    state.currentUser && u.id !== state.currentUser.id
+                      ? `<button class="btn btn-danger btn-sm" data-user-toggle="${u.id}" type="button">${u.is_active ? "Deactivate" : "Activate"}</button>`
+                      : `<span class="mono-meta">You</span>`
+                  }
+                </div>
+              </td>
+            </tr>`
+            )
+            .join("")}
+        </tbody>
+      </table>`;
+
+    wrap.querySelectorAll("button[data-user-reset-mfa]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        await apiFetch(`/api/auth/users/${btn.dataset.userResetMfa}/reset-mfa`, { method: "POST" });
+        await loadUsersAdmin();
+        showBanner("Reset TOTP MFA for user.");
+      });
+    });
+    wrap.querySelectorAll("button[data-user-toggle]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        await apiFetch(`/api/auth/users/${btn.dataset.userToggle}/toggle-active`, { method: "POST" });
+        await loadUsersAdmin();
+        showBanner("Updated user account status.");
+      });
+    });
+  } catch {
+    // Non-admin
+  }
+}
+
+async function bootstrapApp() {
+  const qs = new URLSearchParams(window.location.search);
+  const urlError = qs.get("auth_error") || "";
+  const urlMfaChallenge = qs.get("mfa_challenge");
+  if (urlMfaChallenge) {
+    state.mfaChallengeToken = urlMfaChallenge;
+  }
+
+  state.authProviders = await apiFetch("/api/auth/providers");
+  if (!state.authProviders.auth_enabled) {
+    showAppShell();
+    await loadAll();
+    return;
+  }
+
+  try {
+    const me = await apiFetch("/api/auth/me");
+    state.currentUser = me.user;
+    state.currentSession = me.session;
+    showAppShell();
+    await loadAll();
+  } catch {
+    showAuthGate(urlError);
+  }
+}
+
+wireEvents();
+bootstrapApp();

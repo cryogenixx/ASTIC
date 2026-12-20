@@ -1,0 +1,774 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>ASTIC — Cyber Threat Intelligence & Vulnerability Aggregator</title>
+    <meta
+      name="description"
+      content="Aggregates cybersecurity RSS feeds, CVE & CISA KEV releases, vendor advisories, adversary campaigns, supply chain alerts, and detection content with CVSS, EPSS, and exploit maturity scoring."
+    />
+    <link rel="icon" type="image/png" href="/static/astic-favicon.png" />
+    <link rel="stylesheet" href="/static/styles.css" />
+    <script>
+      (function () {
+        try {
+          var saved = localStorage.getItem("astic_theme");
+          var theme = saved === "light" || saved === "dark" ? saved : "dark";
+          document.documentElement.setAttribute("data-theme", theme);
+        } catch (e) {
+          document.documentElement.setAttribute("data-theme", "dark");
+        }
+      })();
+    </script>
+  </head>
+  <body>
+    <!-- Full-Screen Sign-In / Admin Bootstrap / MFA Challenge Gate -->
+    <div id="auth-screen" class="auth-screen hidden">
+      <button
+        id="btn-auth-theme-toggle"
+        class="theme-toggle-btn auth-theme-toggle"
+        type="button"
+        data-theme-toggle
+        aria-label="Switch to Light Mode"
+        title="Switch to Light Mode"
+      >
+        <svg class="theme-icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <circle cx="12" cy="12" r="4"></circle>
+          <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"></path>
+        </svg>
+        <svg class="theme-icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"></path>
+        </svg>
+      </button>
+      <div class="auth-card">
+        <div class="auth-brand">
+          <img class="auth-logo" src="/static/astic-logo.png" alt="ASTIC logo" />
+          <div>
+            <h1 class="brand-title auth-brand-title">ASTIC</h1>
+            <p class="brand-subtitle">Cyber Threat Intelligence Workstation</p>
+          </div>
+        </div>
+
+        <div id="auth-error-box" class="auth-alert hidden" role="alert"></div>
+
+        <!-- Step 1: Login / Register / First-Admin Bootstrap -->
+        <div id="auth-primary-view">
+          <div id="auth-mode-tabs" class="segmented-tabs auth-tabs">
+            <button id="tab-auth-login" class="seg-tab active" type="button">Sign In</button>
+            <button id="tab-auth-register" class="seg-tab" type="button">Create Account</button>
+          </div>
+
+          <p id="auth-bootstrap-note" class="auth-note hidden">
+            First-time setup: create your Administrator account to secure ASTIC. You can also connect Okta OIDC SSO once signed in.
+          </p>
+
+          <form id="auth-form" class="auth-form">
+            <div id="auth-name-group" class="field-group hidden">
+              <label for="auth-name">Full Name</label>
+              <input id="auth-name" type="text" autocomplete="name" placeholder="e.g. Alex Rivera" />
+            </div>
+
+            <div class="field-group">
+              <label for="auth-email">Work Email</label>
+              <input id="auth-email" type="email" required autocomplete="username" placeholder="analyst@company.com" />
+            </div>
+
+            <div class="field-group">
+              <label for="auth-password">Password</label>
+              <input id="auth-password" type="password" required autocomplete="current-password" placeholder="Minimum 10 characters" />
+            </div>
+
+            <button id="btn-auth-submit" class="btn btn-primary btn-full" type="submit">
+              Sign In
+            </button>
+          </form>
+
+          <div id="okta-sso-section" class="okta-sso-section hidden">
+            <div class="auth-divider"><span>or continue with SSO</span></div>
+            <a id="btn-okta-sso" class="btn btn-secondary btn-full okta-btn" href="/api/auth/okta/login">
+              Continue with Okta SSO
+            </a>
+            <div id="okta-issuer-hint" class="mono-meta" style="text-align:center;margin-top:6px"></div>
+          </div>
+        </div>
+
+        <!-- Step 2: MFA Challenge -->
+        <div id="auth-mfa-view" class="hidden">
+          <h2 class="auth-step-title">Multi-Factor Authentication</h2>
+          <p class="auth-note">
+            Enter the 6-digit code from your authenticator app (Okta Verify, Google Authenticator, 1Password) or a single-use backup recovery code.
+          </p>
+          <form id="auth-mfa-form" class="auth-form">
+            <div class="field-group">
+              <label for="auth-mfa-code">Authenticator or Recovery Code</label>
+              <input
+                id="auth-mfa-code"
+                type="text"
+                required
+                autocomplete="one-time-code"
+                placeholder="123456 or ABCD-EF12"
+                style="font-family:var(--font-mono);font-size:16px;letter-spacing:0.12em;text-align:center"
+              />
+            </div>
+            <button id="btn-mfa-verify-submit" class="btn btn-primary btn-full" type="submit">
+              Verify &amp; Sign In
+            </button>
+            <button id="btn-mfa-back" class="btn btn-ghost btn-full" type="button">
+              Back to Sign In
+            </button>
+          </form>
+        </div>
+      </div>
+    </div>
+
+    <div id="app" class="app-shell hidden">
+      <header class="topbar">
+        <div class="topbar-brand">
+          <img class="brand-logo" src="/static/astic-logo.png" alt="ASTIC logo" />
+          <div>
+            <h1 class="brand-title">ASTIC</h1>
+            <p class="brand-subtitle">CTI &amp; Vulnerability RSS Intelligence</p>
+          </div>
+        </div>
+
+        <div class="telemetry-strip" id="telemetry-strip" aria-label="Live threat telemetry">
+          <div class="metric-chip">
+            <span class="metric-label">Clusters</span>
+            <span class="metric-value" id="stat-clusters">0</span>
+          </div>
+          <div class="metric-chip metric-critical">
+            <span class="metric-label">Critical</span>
+            <span class="metric-value" id="stat-critical">0</span>
+          </div>
+          <div class="metric-chip metric-kev">
+            <span class="metric-label">CISA KEV</span>
+            <span class="metric-value" id="stat-kev">0</span>
+          </div>
+          <div class="metric-chip">
+            <span class="metric-label">Active Feeds</span>
+            <span class="metric-value" id="stat-sources">0</span>
+          </div>
+        </div>
+
+        <div class="topbar-actions">
+          <button id="btn-ingest" class="btn btn-primary" type="button">
+            Refresh Feeds
+          </button>
+          <button id="btn-alerts" class="btn btn-secondary" type="button">
+            Alerts <span id="alerts-badge" class="badge-count hidden">0</span>
+          </button>
+          <button id="btn-briefing" class="btn btn-secondary" type="button">
+            Digests &amp; Trends
+          </button>
+          <button id="btn-sources" class="btn btn-secondary" type="button">
+            Sources
+          </button>
+          <button
+            id="btn-theme-toggle"
+            class="theme-toggle-btn"
+            type="button"
+            data-theme-toggle
+            aria-label="Switch to Light Mode"
+            title="Switch to Light Mode"
+          >
+            <svg class="theme-icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="12" cy="12" r="4"></circle>
+              <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"></path>
+            </svg>
+            <svg class="theme-icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"></path>
+            </svg>
+          </button>
+          <button id="btn-account" class="btn btn-ghost account-btn hidden" type="button" title="Account, MFA, Active Sessions & Okta SSO">
+            <span id="account-mfa-dot" class="status-dot"></span>
+            <span id="account-label">Account</span>
+          </button>
+        </div>
+      </header>
+
+      <div id="status-banner" class="status-banner hidden" role="status" aria-live="polite"></div>
+
+      <div class="workspace">
+        <aside class="sidebar" aria-label="Threat filters">
+          <section class="filter-section">
+            <h2 class="section-heading">Intelligence Streams</h2>
+            <ul id="category-list" class="nav-list"></ul>
+          </section>
+
+          <section class="filter-section">
+            <h2 class="section-heading">Risk &amp; Exploit Scoring</h2>
+
+            <label class="toggle-row" for="filter-kev">
+              <span>CISA KEV Only</span>
+              <input id="filter-kev" type="checkbox" />
+            </label>
+
+            <div class="field-group">
+              <label for="filter-cvss">Min CVSS Score</label>
+              <select id="filter-cvss">
+                <option value="">Any CVSS</option>
+                <option value="9.0">9.0+ (Critical)</option>
+                <option value="7.0">7.0+ (High+)</option>
+                <option value="4.0">4.0+ (Medium+)</option>
+              </select>
+            </div>
+
+            <div class="field-group">
+              <label for="filter-epss">Min EPSS Probability</label>
+              <select id="filter-epss">
+                <option value="">Any EPSS</option>
+                <option value="0.70">70%+ (Imminent)</option>
+                <option value="0.25">25%+ (Elevated)</option>
+                <option value="0.10">10%+ (Notable)</option>
+              </select>
+            </div>
+
+            <div class="field-group">
+              <label for="filter-maturity">Exploit Maturity</label>
+              <select id="filter-maturity">
+                <option value="">Any Maturity</option>
+                <option value="weaponized_kev">Weaponized (CISA KEV)</option>
+                <option value="active_exploitation">Active Exploitation</option>
+                <option value="poc_available">PoC Observed</option>
+                <option value="unproven">Unproven</option>
+              </select>
+            </div>
+
+            <button id="btn-clear-filters" class="btn btn-ghost btn-full" type="button">
+              Reset Filters
+            </button>
+          </section>
+
+          <section class="filter-section">
+            <h2 class="section-heading">Attack Vectors</h2>
+            <ul id="vector-list" class="nav-list nav-list-compact"></ul>
+          </section>
+        </aside>
+
+        <main class="main-panel">
+          <div class="toolbar">
+            <div class="search-box">
+              <input
+                id="search-input"
+                type="search"
+                placeholder="Search CVEs, vendors, threat actors, attack vectors, TTPs..."
+                aria-label="Search threat clusters"
+              />
+            </div>
+
+            <div class="toolbar-controls">
+              <label class="inline-label" for="sort-select">Sort</label>
+              <select id="sort-select">
+                <option value="priority">Priority Score</option>
+                <option value="recent">Most Recent</option>
+                <option value="cvss">Highest CVSS</option>
+                <option value="epss">Highest EPSS</option>
+                <option value="sources">Most Corroborated</option>
+              </select>
+
+              <button id="btn-seed-demo" class="btn btn-ghost" type="button" title="Load sample CTI stories and CVE telemetry">
+                Load Sample Intel
+              </button>
+            </div>
+          </div>
+
+          <div class="stream-header">
+            <span id="stream-count" class="muted-text">Loading clusters...</span>
+            <span id="last-ingest-label" class="muted-text"></span>
+          </div>
+
+          <div id="cluster-list" class="cluster-list" aria-live="polite"></div>
+        </main>
+      </div>
+
+      <!-- Cluster Detail Slide-Over Drawer -->
+      <div id="drawer-backdrop" class="backdrop hidden" aria-hidden="true"></div>
+      <aside id="cluster-drawer" class="drawer hidden" aria-label="Threat cluster details">
+        <div class="drawer-header">
+          <div>
+            <span id="drawer-tier" class="tier-badge">CRITICAL</span>
+            <span id="drawer-method" class="mono-meta"></span>
+          </div>
+          <div class="drawer-header-actions">
+            <button id="btn-drawer-misp" class="btn btn-secondary btn-sm" type="button">
+              Export MISP JSON
+            </button>
+            <button id="btn-close-drawer" class="icon-btn" type="button" aria-label="Close details">&times;</button>
+          </div>
+        </div>
+        <div id="drawer-body" class="drawer-body"></div>
+      </aside>
+
+      <!-- Manage Sources Modal (Full CRUD + Background Polling Scheduler) -->
+      <div id="sources-modal" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="sources-modal-title">
+        <div class="modal modal-wide">
+          <div class="modal-header">
+            <div>
+              <h2 id="sources-modal-title">Manage Intelligence Sources &amp; Polling</h2>
+              <p class="muted-text">Add, update, test, toggle, or remove RSS/Atom/RDF/CISA-KEV feeds and control background polling.</p>
+            </div>
+            <button id="btn-close-sources" class="icon-btn" type="button" aria-label="Close sources modal">&times;</button>
+          </div>
+
+          <div class="modal-body">
+            <div id="scheduler-bar" class="scheduler-bar">
+              <div class="scheduler-info">
+                <span id="scheduler-dot" class="status-dot"></span>
+                <strong id="scheduler-label">Background Polling: Checking...</strong>
+                <span id="scheduler-meta" class="mono-meta"></span>
+              </div>
+              <div class="scheduler-actions">
+                <button id="btn-scheduler-toggle" class="btn btn-secondary btn-sm" type="button">Pause Polling</button>
+                <button id="btn-scheduler-run" class="btn btn-primary btn-sm" type="button">Poll Due Feeds</button>
+              </div>
+            </div>
+
+            <div class="sources-layout">
+              <form id="source-form" class="source-form">
+                <h3 id="source-form-title">Add New Source</h3>
+                <input type="hidden" id="src-id" value="" />
+
+                <div class="field-group">
+                  <label for="src-name">Source Name</label>
+                  <input id="src-name" type="text" required placeholder="e.g. Mandiant Threat Intelligence" />
+                </div>
+
+                <div class="field-group">
+                  <label for="src-url">Feed URL</label>
+                  <div class="input-with-btn">
+                    <input id="src-url" type="url" required placeholder="https://example.com/feed.xml" />
+                    <button id="btn-test-feed" class="btn btn-secondary" type="button">Test</button>
+                  </div>
+                  <div id="feed-test-result" class="helper-text"></div>
+                </div>
+
+                <div class="form-row-2">
+                  <div class="field-group">
+                    <label for="src-category">Category</label>
+                    <select id="src-category">
+                      <option value="cve_kev">CVE &amp; KEV Releases</option>
+                      <option value="vendor_advisory">Vendor Advisories</option>
+                      <option value="adversary_campaign">Adversary Campaigns</option>
+                      <option value="detection_content">Detection Content</option>
+                      <option value="supply_chain">Supply Chain &amp; OSS</option>
+                      <option value="gov_bulletin">Gov &amp; CERT Bulletins</option>
+                      <option value="tradecraft">Tradecraft &amp; Research</option>
+                      <option value="news" selected>Cybersecurity News</option>
+                    </select>
+                  </div>
+
+                  <div class="field-group">
+                    <label for="src-feed-type">Feed Format</label>
+                    <select id="src-feed-type">
+                      <option value="rss">RSS / Atom / RDF</option>
+                      <option value="cisa_kev_json">CISA KEV JSON</option>
+                    </select>
+                  </div>
+                </div>
+
+                <div class="form-row-2">
+                  <div class="field-group">
+                    <label for="src-weight">Trust Weight (0.2–2.0)</label>
+                    <input id="src-weight" type="number" step="0.05" min="0.2" max="2.0" value="1.1" />
+                  </div>
+
+                  <div class="field-group">
+                    <label for="src-interval">Poll Interval (min)</label>
+                    <input id="src-interval" type="number" min="5" max="1440" value="60" />
+                  </div>
+                </div>
+
+                <div class="field-group">
+                  <label for="src-tags">Tags (comma-separated)</label>
+                  <input id="src-tags" type="text" placeholder="apt, vendor, zero-day" />
+                </div>
+
+                <label class="toggle-row" for="src-enabled">
+                  <span>Source Enabled</span>
+                  <input id="src-enabled" type="checkbox" checked />
+                </label>
+
+                <div class="form-actions">
+                  <button id="btn-save-source" class="btn btn-primary" type="submit">Add Source</button>
+                  <button id="btn-cancel-edit" class="btn btn-ghost hidden" type="button">Cancel Edit</button>
+                </div>
+              </form>
+
+              <div class="sources-list-pane">
+                <div class="sources-list-header">
+                  <input id="sources-filter-input" type="search" placeholder="Filter sources by name, category, or URL..." />
+                  <button id="btn-reset-defaults" class="btn btn-ghost" type="button">Restore Defaults</button>
+                </div>
+                <div id="sources-table-wrap" class="sources-table-wrap"></div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Digests & Trends Modal -->
+      <div id="briefing-modal" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="briefing-modal-title">
+        <div class="modal modal-wide">
+          <div class="modal-header">
+            <div>
+              <h2 id="briefing-modal-title">Digests &amp; Threat Trends</h2>
+              <p class="muted-text" id="digest-subtitle">Switch between Daily (24h), 3-Day Trend (72h), and Weekly (7d) reports with period-over-period velocity and email-ready HTML.</p>
+            </div>
+            <button id="btn-close-briefing" class="icon-btn" type="button" aria-label="Close digests modal">&times;</button>
+          </div>
+          <div class="modal-body digest-modal-body">
+            <div class="digest-tabs-bar">
+              <div class="segmented-tabs" role="tablist" aria-label="Digest cadence">
+                <button class="seg-tab" data-cadence="daily" role="tab" type="button">
+                  Daily <span class="tab-sub">24h</span>
+                </button>
+                <button class="seg-tab active" data-cadence="trend_3d" role="tab" type="button">
+                  3-Day Trend <span class="tab-sub">72h</span>
+                </button>
+                <button class="seg-tab" data-cadence="weekly" role="tab" type="button">
+                  Weekly Digest <span class="tab-sub">7d</span>
+                </button>
+              </div>
+
+              <div class="digest-filter-inline">
+                <div class="field-group field-inline">
+                  <label for="brief-min-score">Min Score</label>
+                  <input id="brief-min-score" type="number" min="0" max="100" value="0" style="width:74px" />
+                </div>
+                <label class="checkbox-inline" for="brief-kev-only">
+                  <input id="brief-kev-only" type="checkbox" />
+                  <span>KEV Only</span>
+                </label>
+                <div class="field-group field-inline">
+                  <label for="brief-view">View</label>
+                  <select id="brief-view" style="width:180px">
+                    <option value="email_preview">Email Preview (HTML)</option>
+                    <option value="markdown" selected>Markdown Brief</option>
+                    <option value="html">HTML Source</option>
+                    <option value="json">JSON Payload</option>
+                  </select>
+                </div>
+                <button id="btn-copy-briefing" class="btn btn-secondary btn-sm" type="button">Copy</button>
+                <button id="btn-download-briefing" class="btn btn-primary btn-sm" type="button">Download</button>
+                <button id="btn-download-misp" class="btn btn-secondary btn-sm" type="button" title="Download MISP 2.4+ JSON bundle for this cadence">MISP JSON</button>
+              </div>
+            </div>
+
+            <div id="digest-analytics-panel" class="digest-analytics-panel"></div>
+
+            <pre id="briefing-output" class="briefing-output">Loading digest...</pre>
+            <iframe
+              id="briefing-html-preview"
+              class="briefing-iframe hidden"
+              title="HTML Email Digest Preview"
+              sandbox="allow-popups allow-popups-to-escape-sandbox"
+            ></iframe>
+          </div>
+        </div>
+      </div>
+
+      <!-- Watchlist Alerts & Rules Modal -->
+      <div id="alerts-modal" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="alerts-modal-title">
+        <div class="modal modal-wide">
+          <div class="modal-header">
+            <div>
+              <h2 id="alerts-modal-title">Watchlist Alerts &amp; Custom Rules</h2>
+              <p class="muted-text">Narrow threat streams down to your exact vendors, products, attack vectors, threat actors, and CVSS/EPSS/KEV thresholds.</p>
+            </div>
+            <button id="btn-close-alerts" class="icon-btn" type="button" aria-label="Close alerts modal">&times;</button>
+          </div>
+
+          <div class="modal-body digest-modal-body">
+            <div class="digest-tabs-bar">
+              <div class="segmented-tabs" role="tablist" aria-label="Alerts sections">
+                <button class="seg-tab active" data-alerts-tab="events" role="tab" type="button">
+                  Triggered Alerts <span id="tab-alerts-count" class="tab-sub">0</span>
+                </button>
+                <button class="seg-tab" data-alerts-tab="rules" role="tab" type="button">
+                  Watchlist Rules <span id="tab-rules-count" class="tab-sub">0</span>
+                </button>
+              </div>
+
+              <div class="digest-filter-inline">
+                <button id="btn-eval-rules" class="btn btn-primary btn-sm" type="button">Evaluate Rules Now</button>
+                <button id="btn-ack-all" class="btn btn-secondary btn-sm" type="button">Acknowledge All</button>
+                <button id="btn-seed-rules" class="btn btn-ghost btn-sm" type="button">Load Starter Rules</button>
+              </div>
+            </div>
+
+            <!-- Tab 1: Triggered Alerts -->
+            <div id="alerts-events-pane" class="alerts-events-pane"></div>
+
+            <!-- Tab 2: Watchlist Rules CRUD -->
+            <div id="alerts-rules-pane" class="sources-layout hidden">
+              <form id="rule-form" class="source-form">
+                <h3 id="rule-form-title">Create Watchlist Rule</h3>
+                <input type="hidden" id="rule-id" value="" />
+
+                <div class="field-group">
+                  <label for="rule-name">Rule Name</label>
+                  <input id="rule-name" type="text" required placeholder="e.g. Corp Edge &amp; Identity Watchlist" />
+                </div>
+
+                <div class="field-group">
+                  <label for="rule-vendors">Vendors (comma-separated)</label>
+                  <input id="rule-vendors" type="text" placeholder="Fortinet, Cisco, Microsoft, Okta" />
+                </div>
+
+                <div class="field-group">
+                  <label for="rule-keywords">Products / Keywords (comma-separated)</label>
+                  <input id="rule-keywords" type="text" placeholder="FortiOS, Exchange, npm, GitHub Actions" />
+                </div>
+
+                <div class="field-group">
+                  <label for="rule-vectors">Attack Vectors (comma-separated)</label>
+                  <input id="rule-vectors" type="text" placeholder="Edge / VPN Appliance Exploit, Supply Chain Compromise" />
+                </div>
+
+                <div class="field-group">
+                  <label for="rule-actors">Threat Actors (comma-separated)</label>
+                  <input id="rule-actors" type="text" placeholder="Salt Typhoon, RansomHub, Scattered Spider" />
+                </div>
+
+                <div class="form-row-2">
+                  <div class="field-group">
+                    <label for="rule-min-cvss">Min CVSS</label>
+                    <input id="rule-min-cvss" type="number" step="0.1" min="0" max="10" placeholder="e.g. 8.0" />
+                  </div>
+                  <div class="field-group">
+                    <label for="rule-min-epss">Min EPSS (0.0–1.0)</label>
+                    <input id="rule-min-epss" type="number" step="0.05" min="0" max="1" placeholder="e.g. 0.50" />
+                  </div>
+                </div>
+
+                <div class="form-row-2">
+                  <div class="field-group">
+                    <label for="rule-min-priority">Min Priority (0–100)</label>
+                    <input id="rule-min-priority" type="number" min="0" max="100" placeholder="e.g. 60" />
+                  </div>
+                  <div class="field-group">
+                    <label for="rule-webhook">Webhook URL (optional)</label>
+                    <input id="rule-webhook" type="url" placeholder="https://hooks.slack.com/..." />
+                  </div>
+                </div>
+
+                <label class="toggle-row" for="rule-kev-only">
+                  <span>Require CISA KEV</span>
+                  <input id="rule-kev-only" type="checkbox" />
+                </label>
+
+                <label class="toggle-row" for="rule-enabled">
+                  <span>Rule Enabled</span>
+                  <input id="rule-enabled" type="checkbox" checked />
+                </label>
+
+                <div class="form-actions">
+                  <button id="btn-save-rule" class="btn btn-primary" type="submit">Add Rule</button>
+                  <button id="btn-cancel-rule-edit" class="btn btn-ghost hidden" type="button">Cancel Edit</button>
+                </div>
+              </form>
+
+              <div class="sources-list-pane">
+                <div id="rules-table-wrap" class="sources-table-wrap"></div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Account, MFA, Active Sessions & Okta OIDC Security Center Modal -->
+      <div id="security-modal" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="security-modal-title">
+        <div class="modal modal-wide">
+          <div class="modal-header">
+            <div>
+              <h2 id="security-modal-title">Account &amp; Security Center</h2>
+              <p class="muted-text" id="security-user-summary">Manage TOTP MFA, active per-user sessions, Okta OIDC SSO, and users.</p>
+            </div>
+            <div class="drawer-header-actions">
+              <button id="btn-logout" class="btn btn-danger btn-sm" type="button">Sign Out</button>
+              <button id="btn-close-security" class="icon-btn" type="button" aria-label="Close security center">&times;</button>
+            </div>
+          </div>
+
+          <div class="modal-body digest-modal-body">
+            <div class="digest-tabs-bar">
+              <div class="segmented-tabs" role="tablist" aria-label="Security sections">
+                <button class="seg-tab active" data-sec-tab="mfa" role="tab" type="button">
+                  Profile &amp; MFA
+                </button>
+                <button class="seg-tab" data-sec-tab="sessions" role="tab" type="button">
+                  Active Sessions <span id="tab-sessions-count" class="tab-sub">0</span>
+                </button>
+                <button id="tab-btn-okta" class="seg-tab hidden" data-sec-tab="okta" role="tab" type="button">
+                  Okta OIDC SSO
+                </button>
+                <button id="tab-btn-users" class="seg-tab hidden" data-sec-tab="users" role="tab" type="button">
+                  Users
+                </button>
+              </div>
+            </div>
+
+            <!-- Tab 1: Profile & TOTP MFA -->
+            <div id="sec-pane-mfa" class="sources-layout">
+              <div class="source-form">
+                <h3>Authenticator App MFA (TOTP)</h3>
+                <div id="mfa-status-box" class="mfa-status-box"></div>
+
+                <div id="mfa-enroll-start">
+                  <p class="muted-text" style="font-size:12.5px;margin-bottom:10px">
+                    Protect your account with RFC 6238 time-based codes using Okta Verify, Google Authenticator, 1Password, or Authy.
+                  </p>
+                  <button id="btn-mfa-start" class="btn btn-primary" type="button">
+                    Enable Authenticator MFA
+                  </button>
+                </div>
+
+                <div id="mfa-enroll-verify" class="hidden" style="display:flex;flex-direction:column;gap:10px">
+                  <div class="field-group">
+                    <label>Manual Setup Secret (Base32)</label>
+                    <div class="input-with-btn">
+                      <input id="mfa-secret-display" type="text" readonly style="font-family:var(--font-mono)" />
+                      <button id="btn-copy-mfa-secret" class="btn btn-secondary btn-sm" type="button">Copy</button>
+                    </div>
+                  </div>
+                  <div class="field-group">
+                    <label>otpauth:// Provisioning URI</label>
+                    <input id="mfa-uri-display" type="text" readonly style="font-family:var(--font-mono);font-size:11px" />
+                  </div>
+                  <form id="mfa-verify-setup-form" style="display:flex;flex-direction:column;gap:8px">
+                    <div class="field-group">
+                      <label for="mfa-setup-code">Enter 6-Digit Code to Activate</label>
+                      <input id="mfa-setup-code" type="text" required placeholder="123456" style="font-family:var(--font-mono)" />
+                    </div>
+                    <button class="btn btn-primary" type="submit">Verify &amp; Enable MFA</button>
+                  </form>
+                </div>
+
+                <div id="mfa-recovery-box" class="hidden">
+                  <h4 style="margin:8px 0 4px;font-size:13px">Save Your Backup Recovery Codes</h4>
+                  <p class="muted-text" style="font-size:11.5px;margin-bottom:8px">
+                    Each code can be used once if you lose access to your authenticator app. They are only shown now.
+                  </p>
+                  <div id="mfa-recovery-grid" class="recovery-grid"></div>
+                  <button id="btn-copy-recovery" class="btn btn-secondary btn-sm" type="button" style="margin-top:8px">
+                    Copy Recovery Codes
+                  </button>
+                </div>
+
+                <form id="mfa-disable-form" class="hidden" style="display:flex;flex-direction:column;gap:8px;margin-top:8px">
+                  <h4 style="margin:0;font-size:13px">Disable MFA</h4>
+                  <div id="mfa-disable-pw-group" class="field-group">
+                    <label for="mfa-disable-password">Current Password</label>
+                    <input id="mfa-disable-password" type="password" placeholder="Current password" />
+                  </div>
+                  <div class="field-group">
+                    <label for="mfa-disable-code">Current 6-Digit Code or Recovery Code</label>
+                    <input id="mfa-disable-code" type="text" required placeholder="123456" style="font-family:var(--font-mono)" />
+                  </div>
+                  <button class="btn btn-danger btn-sm" type="submit">Disable MFA</button>
+                </form>
+              </div>
+
+              <div class="sources-list-pane">
+                <form id="change-password-form" class="source-form">
+                  <h3>Change Password</h3>
+                  <div class="field-group">
+                    <label for="pw-current">Current Password</label>
+                    <input id="pw-current" type="password" required />
+                  </div>
+                  <div class="field-group">
+                    <label for="pw-new">New Password (min 10 characters)</label>
+                    <input id="pw-new" type="password" required minlength="10" />
+                  </div>
+                  <button class="btn btn-secondary" type="submit">Update Password</button>
+                </form>
+              </div>
+            </div>
+
+            <!-- Tab 2: Active Per-User Sessions -->
+            <div id="sec-pane-sessions" class="hidden">
+              <div class="sources-list-header" style="justify-content:space-between;margin-bottom:10px">
+                <span class="muted-text">Per-user sessions bound to encrypted HttpOnly cookies.</span>
+                <button id="btn-revoke-other-sessions" class="btn btn-danger btn-sm" type="button">
+                  Sign Out All Other Devices
+                </button>
+              </div>
+              <div id="sessions-table-wrap" class="sources-table-wrap"></div>
+            </div>
+
+            <!-- Tab 3: Okta OIDC SSO Configuration (Admin Only) -->
+            <div id="sec-pane-okta" class="hidden">
+              <form id="okta-config-form" class="source-form">
+                <h3>Okta OpenID Connect (OIDC + PKCE) Integration</h3>
+                <p class="muted-text" style="font-size:12.5px">
+                  In Okta Admin Console, create an <strong>OIDC - Web Application</strong> (or SPA with PKCE), enable Authorization Code grant, and add the Redirect URI below as a Sign-in redirect URI.
+                </p>
+
+                <div class="field-group">
+                  <label for="okta-issuer">Okta Issuer URL</label>
+                  <div class="input-with-btn">
+                    <input id="okta-issuer" type="url" placeholder="https://your-org.okta.com/oauth2/default" />
+                    <button id="btn-test-okta" class="btn btn-secondary" type="button">Test Discovery</button>
+                  </div>
+                  <div id="okta-test-result" class="helper-text"></div>
+                </div>
+
+                <div class="form-row-2">
+                  <div class="field-group">
+                    <label for="okta-client-id">Okta Client ID</label>
+                    <input id="okta-client-id" type="text" placeholder="0oa..." />
+                  </div>
+                  <div class="field-group">
+                    <label for="okta-client-secret">Okta Client Secret (optional for PKCE)</label>
+                    <input id="okta-client-secret" type="password" placeholder="Leave blank to keep existing or use PKCE" />
+                  </div>
+                </div>
+
+                <div class="field-group">
+                  <label for="okta-redirect-uri">Callback Redirect URI</label>
+                  <div class="input-with-btn">
+                    <input id="okta-redirect-uri" type="url" placeholder="http://127.0.0.1:8000/api/auth/okta/callback" />
+                    <button id="btn-copy-okta-redirect" class="btn btn-secondary btn-sm" type="button">Copy</button>
+                  </div>
+                </div>
+
+                <div class="form-row-2">
+                  <div class="field-group">
+                    <label for="okta-admin-group">Okta Admin Group (optional)</label>
+                    <input id="okta-admin-group" type="text" placeholder="e.g. ASTIC-Admins" />
+                  </div>
+                  <div class="field-group">
+                    <label for="okta-domains">Allowed Email Domains (comma-separated)</label>
+                    <input id="okta-domains" type="text" placeholder="e.g. company.com, corp.io" />
+                  </div>
+                </div>
+
+                <div class="field-group">
+                  <label for="okta-scopes">OIDC Scopes</label>
+                  <input id="okta-scopes" type="text" value="openid profile email groups" />
+                </div>
+
+                <label class="toggle-row" for="okta-trust-mfa">
+                  <span>Trust Okta IdP MFA (honor Okta Verify / amr claims)</span>
+                  <input id="okta-trust-mfa" type="checkbox" checked />
+                </label>
+
+                <div class="form-actions">
+                  <button class="btn btn-primary" type="submit">Save Okta SSO Config</button>
+                </div>
+              </form>
+            </div>
+
+            <!-- Tab 4: Users Admin -->
+            <div id="sec-pane-users" class="hidden">
+              <div id="users-table-wrap" class="sources-table-wrap"></div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <script type="module" src="/static/app.js"></script>
+  </body>
+</html>

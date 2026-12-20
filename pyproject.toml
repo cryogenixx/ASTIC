@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "astic"
+version = "0.1.0"
+description = "Cybersecurity Threat Intelligence & Vulnerability RSS Aggregator with CVE/KEV/EPSS scoring and hybrid story clustering."
+requires-python = ">=3.11"
+dependencies = [
+    "fastapi>=0.115.0",
+    "uvicorn>=0.30.0",
+    "pydantic>=2.8.0",
+    "click>=8.1.7",
+    "urllib3>=2.2.0",
+]
+
+[project.scripts]
+astic = "astic.cli:cli"
+
+[tool.setuptools.packages.find]
+where = ["backend"]

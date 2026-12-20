@@ -1,0 +1,10 @@
+[Unit]
+Description=ASTIC Scheduled CTI Feed Poller & Watchlist Evaluator
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/home/antigravity/astic
+ExecStart=/home/antigravity/astic/astic poll-once
+EnvironmentFile=-/home/antigravity/astic/.env
