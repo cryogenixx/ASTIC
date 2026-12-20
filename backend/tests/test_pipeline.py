@@ -359,6 +359,31 @@ class ASTICPipelineTests(unittest.TestCase):
             server.should_exit = True
             thread.join(timeout=3)
 
+    def test_static_site_export(self) -> None:
+        from astic.static_site import export_static_site
+
+        out_dir = Path(self.tmpdir.name) / "pages_site"
+        summary = export_static_site(self.db, out_dir, fallback_demo=True, source_mode="demo")
+        self.assertGreaterEqual(summary["clusters"], 10)
+        self.assertEqual(summary["sources"], 23)
+        self.assertTrue((out_dir / "index.html").exists())
+        self.assertTrue((out_dir / ".nojekyll").exists())
+        self.assertTrue((out_dir / "static" / "app.js").exists())
+        self.assertTrue((out_dir / "static" / "styles.css").exists())
+        self.assertTrue((out_dir / "digests" / "trend_3d.md").exists())
+        self.assertTrue((out_dir / "digests" / "trend_3d.html").exists())
+        self.assertTrue((out_dir / "digests" / "misp-bundle.json").exists())
+
+        html = (out_dir / "index.html").read_text(encoding="utf-8")
+        self.assertIn("window.ASTIC_STATIC_MODE = true;", html)
+        self.assertIn('href="./static/styles.css"', html)
+        self.assertNotIn('href="/static/styles.css"', html)
+
+        clusters = json.loads((out_dir / "api-data" / "clusters.json").read_text(encoding="utf-8"))
+        digests = json.loads((out_dir / "api-data" / "digests.json").read_text(encoding="utf-8"))
+        self.assertGreaterEqual(len(clusters), 10)
+        self.assertSetEqual(set(digests.keys()), {"daily", "trend_3d", "weekly"})
+
 
 if __name__ == "__main__":
     unittest.main()

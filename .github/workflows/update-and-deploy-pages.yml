@@ -1,0 +1,129 @@
+name: Update Intelligence & Deploy GitHub Pages
+
+on:
+  schedule:
+    # Automatically refresh all 23 live CTI feeds, enrich CVEs, and redeploy Pages every 6 hours
+    - cron: "0 */6 * * *"
+  push:
+    branches: ["main", "initial-astic"]
+    paths-ignore:
+      - "README.md"
+  workflow_dispatch:
+    inputs:
+      skip_live_ingest:
+        description: "Skip live RSS fetch and use sample intel if DB is empty"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: "astic-pages"
+  cancel-in-progress: false
+
+jobs:
+  build-intelligence-site:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install ASTIC
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e .
+
+      - name: Restore historical SQLite DB cache (for 3-Day & Weekly trend velocity)
+        uses: actions/cache@v4
+        with:
+          path: data/astic.db
+          key: astic-intel-db-${{ github.run_id }}
+          restore-keys: |
+            astic-intel-db-
+
+      - name: Ingest live CTI RSS/KEV feeds and enrich CVEs
+        if: ${{ inputs.skip_live_ingest != true }}
+        continue-on-error: true
+        run: |
+          mkdir -p data
+          ./astic ingest
+          ./astic alerts evaluate
+
+      - name: Export self-contained GitHub Pages test site
+        run: |
+          MODE="live"
+          if [ "${{ inputs.skip_live_ingest }}" = "true" ]; then
+            MODE="demo"
+          fi
+          ./astic export-site --out _site --fallback-demo --mode "$MODE"
+
+      - name: Write run summary to GitHub Actions
+        run: |
+          python - <<'PY'
+          import json, os
+          from pathlib import Path
+
+          meta = json.loads(Path("_site/api-data/meta.json").read_text())
+          stats = json.loads(Path("_site/api-data/stats.json").read_text())
+          clusters = json.loads(Path("_site/api-data/clusters.json").read_text())
+
+          lines = [
+              "## ASTIC Automated Intelligence Update",
+              "",
+              f"- **Snapshot Mode:** `{meta['source_mode']}`",
+              f"- **Generated (UTC):** `{meta['generated_at']}`",
+              f"- **Correlated Clusters:** {stats['total_clusters']} ({stats['critical_clusters']} Critical, {stats['kev_clusters']} CISA KEV)",
+              f"- **Active Feeds:** {stats['enabled_sources']}/{stats['total_sources']}",
+              f"- **Watchlist Alerts:** {meta['alert_count']}",
+              "",
+              "### Top 5 Prioritized Threats",
+              "| Tier | Score | Cluster | Attack Vector | CVSS | EPSS |",
+              "| :--- | :---: | :--- | :--- | :---: | :---: |",
+          ]
+          for c in clusters[:5]:
+              cvss = f"{c['max_cvss']:.1f}" if c.get("max_cvss") is not None else "—"
+              epss = f"{c['max_epss']*100:.1f}%" if c.get("max_epss") is not None else "—"
+              lines.append(
+                  f"| **{c['severity_tier'].upper()}** | {round(c['priority_score'])} | {c['title']} | {c['primary_attack_vector']} | {cvss} | {epss} |"
+              )
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+          if summary_path:
+              Path(summary_path).write_text("\n".join(lines) + "\n", encoding="utf-8")
+          print("\n".join(lines))
+          PY
+
+      - name: Upload Markdown, HTML, and MISP digest artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: astic-digests
+          path: _site/digests/
+          retention-days: 14
+
+      - name: Configure GitHub Pages
+        uses: actions/configure-pages@v5
+
+      - name: Upload GitHub Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: "_site"
+
+  deploy-pages:
+    needs: build-intelligence-site
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy ASTIC test site to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

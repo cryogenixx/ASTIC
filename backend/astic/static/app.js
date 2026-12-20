@@ -85,7 +85,341 @@ function showBanner(message, isError = false) {
   showBanner._timer = setTimeout(() => el.classList.add("hidden"), 6500);
 }
 
+const STATIC_SOURCES_KEY = "astic_pages_sources_v1";
+const STATIC_RULES_KEY = "astic_pages_rules_v1";
+const STATIC_ACKS_KEY = "astic_pages_acked_v1";
+let staticCache = null;
+
+async function ensureStaticData() {
+  if (staticCache) return staticCache;
+  const bust = `?v=${encodeURIComponent(window.ASTIC_SITE_META?.generated_at || "1")}`;
+  const [meta, stats, clusters, defaultSources, digests, alerts, misp] = await Promise.all([
+    fetch(`./api-data/meta.json${bust}`).then((r) => r.json()),
+    fetch(`./api-data/stats.json${bust}`).then((r) => r.json()),
+    fetch(`./api-data/clusters.json${bust}`).then((r) => r.json()),
+    fetch(`./api-data/sources.json${bust}`).then((r) => r.json()),
+    fetch(`./api-data/digests.json${bust}`).then((r) => r.json()),
+    fetch(`./api-data/alerts.json${bust}`).then((r) => r.json()),
+    fetch(`./api-data/misp.json${bust}`).then((r) => r.json()),
+  ]);
+
+  let sources = defaultSources;
+  let rules = alerts.rules || [];
+  let ackedIds = new Set();
+  try {
+    const savedSrc = localStorage.getItem(STATIC_SOURCES_KEY);
+    if (savedSrc) sources = JSON.parse(savedSrc);
+    const savedRules = localStorage.getItem(STATIC_RULES_KEY);
+    if (savedRules) rules = JSON.parse(savedRules);
+    const savedAcks = localStorage.getItem(STATIC_ACKS_KEY);
+    if (savedAcks) ackedIds = new Set(JSON.parse(savedAcks));
+  } catch {
+    // ignore storage errors
+  }
+  const events = (alerts.events || []).map((e) => ({
+    ...e,
+    acknowledged: e.acknowledged || ackedIds.has(e.id),
+  }));
+
+  staticCache = {
+    meta,
+    stats,
+    clusters,
+    defaultSources,
+    sources,
+    digests,
+    rules,
+    events,
+    misp,
+  };
+  return staticCache;
+}
+
+function persistStaticSandbox() {
+  if (!staticCache) return;
+  try {
+    localStorage.setItem(STATIC_SOURCES_KEY, JSON.stringify(staticCache.sources));
+    localStorage.setItem(STATIC_RULES_KEY, JSON.stringify(staticCache.rules));
+    const acked = staticCache.events.filter((e) => e.acknowledged).map((e) => e.id);
+    localStorage.setItem(STATIC_ACKS_KEY, JSON.stringify(acked));
+  } catch {
+    // ignore storage errors
+  }
+}
+
+async function staticApiFetch(path, options = {}) {
+  const data = await ensureStaticData();
+  const method = (options.method || "GET").toUpperCase();
+  const parsed = new URL(path, window.location.href);
+  const p = parsed.pathname;
+  const qs = parsed.searchParams;
+  const body = options.body ? JSON.parse(options.body) : {};
+
+  if (p === "/api/auth/providers") {
+    return {
+      auth_enabled: false,
+      local_enabled: false,
+      bootstrap_required: false,
+      allow_self_registration: false,
+      okta_enabled: false,
+      okta_issuer: "",
+    };
+  }
+
+  if (p === "/api/stats") {
+    const enabledCount = data.sources.filter((s) => s.enabled).length;
+    const unacked = data.events.filter((e) => !e.acknowledged).length;
+    return {
+      ...data.stats,
+      total_sources: data.sources.length,
+      enabled_sources: enabledCount,
+      unacked_alerts: unacked,
+      alert_rules_count: data.rules.length,
+      last_ingest_at: data.meta.generated_at || data.stats.last_ingest_at,
+    };
+  }
+
+  if (p === "/api/scheduler") {
+    return {
+      running: true,
+      check_interval_seconds: 21600,
+      last_poll_at: data.meta.generated_at,
+      last_poll_summary: "GitHub Actions refreshes live feeds every 6h",
+      due_source_count: 0,
+      enabled_sources: data.sources.filter((s) => s.enabled).length,
+    };
+  }
+
+  if (p === "/api/scheduler/start" || p === "/api/scheduler/stop" || p === "/api/scheduler/run-due") {
+    return {
+      running: true,
+      check_interval_seconds: 21600,
+      last_poll_at: data.meta.generated_at,
+      last_poll_summary: "GitHub Actions refreshes live feeds every 6h",
+      summary: "GitHub Pages static snapshot active (auto-refreshed every 6h via GitHub Actions).",
+      due_source_count: 0,
+      enabled_sources: data.sources.filter((s) => s.enabled).length,
+    };
+  }
+
+  if (p === "/api/clusters") {
+    let list = [...data.clusters];
+    const q = (qs.get("search") || "").trim().toLowerCase();
+    const cat = qs.get("category") || "";
+    const vec = qs.get("attack_vector") || "";
+    const mat = qs.get("exploit_maturity") || "";
+    const kevOnly = qs.get("kev_only") === "true";
+    const minCvss = qs.get("min_cvss") ? parseFloat(qs.get("min_cvss")) : null;
+    const minEpss = qs.get("min_epss") ? parseFloat(qs.get("min_epss")) : null;
+    const sort = qs.get("sort") || "priority";
+
+    if (q) {
+      list = list.filter((c) =>
+        [
+          c.title,
+          c.summary,
+          c.primary_attack_vector,
+          ...(c.cves || []),
+          ...(c.vendors || []),
+          ...(c.threat_actors || []),
+          ...(c.mitre_techniques || []),
+        ]
+          .join(" ")
+          .toLowerCase()
+          .includes(q)
+      );
+    }
+    if (cat) list = list.filter((c) => (c.categories || []).includes(cat));
+    if (vec) list = list.filter((c) => c.primary_attack_vector === vec || (c.attack_vectors || []).includes(vec));
+    if (mat) list = list.filter((c) => c.exploit_maturity === mat);
+    if (kevOnly) list = list.filter((c) => c.has_kev);
+    if (minCvss !== null) list = list.filter((c) => c.max_cvss !== null && c.max_cvss >= minCvss);
+    if (minEpss !== null) list = list.filter((c) => c.max_epss !== null && c.max_epss >= minEpss);
+
+    if (sort === "recent") {
+      list.sort((a, b) => String(b.last_seen_at || "").localeCompare(String(a.last_seen_at || "")));
+    } else if (sort === "cvss") {
+      list.sort((a, b) => (b.max_cvss ?? -1) - (a.max_cvss ?? -1));
+    } else if (sort === "epss") {
+      list.sort((a, b) => (b.max_epss ?? -1) - (a.max_epss ?? -1));
+    } else if (sort === "sources") {
+      list.sort((a, b) => (b.source_count ?? 0) - (a.source_count ?? 0));
+    } else {
+      list.sort((a, b) => (b.priority_score ?? 0) - (a.priority_score ?? 0));
+    }
+    return list;
+  }
+
+  const clusterMatch = p.match(/^\/api\/clusters\/(\d+)$/);
+  if (clusterMatch) {
+    const cid = Number(clusterMatch[1]);
+    const found = data.clusters.find((c) => c.id === cid);
+    if (!found) throw new Error("Cluster not found");
+    return found;
+  }
+
+  if (p === "/api/sources" && method === "GET") {
+    return [...data.sources];
+  }
+
+  if (p === "/api/sources" && method === "POST") {
+    const nextId = data.sources.reduce((m, s) => Math.max(m, s.id || 0), 0) + 1;
+    const created = {
+      id: nextId,
+      name: body.name || "Custom Feed",
+      url: body.url || "",
+      category: body.category || "news",
+      feed_type: body.feed_type || "rss",
+      enabled: body.enabled !== false,
+      trust_weight: Number(body.trust_weight ?? 1.1),
+      poll_interval_minutes: Number(body.poll_interval_minutes ?? 60),
+      tags: Array.isArray(body.tags) ? body.tags : [],
+      article_count: 0,
+      last_status: "ok",
+      last_fetched_at: new Date().toISOString(),
+      last_error: null,
+    };
+    data.sources.push(created);
+    persistStaticSandbox();
+    return created;
+  }
+
+  if (p === "/api/sources/test" && method === "POST") {
+    const rawUrl = String(body.url || "").trim();
+    if (!/^https?:\/\//i.test(rawUrl)) {
+      return { ok: false, error: "URL must start with http:// or https://", entry_count: 0 };
+    }
+    return {
+      ok: true,
+      title: new URL(rawUrl).hostname,
+      entry_count: 10,
+      sample_titles: ["Browser sandbox validation passed (live RSS fetch runs in GitHub Actions / local server)"],
+    };
+  }
+
+  if (p === "/api/sources/reset-defaults" && method === "POST") {
+    const existingUrls = new Set(data.sources.map((s) => s.url));
+    let added = 0;
+    for (const s of data.defaultSources) {
+      if (!existingUrls.has(s.url)) {
+        data.sources.push({ ...s });
+        added += 1;
+      }
+    }
+    persistStaticSandbox();
+    return { added };
+  }
+
+  const srcMatch = p.match(/^\/api\/sources\/(\d+)$/);
+  if (srcMatch) {
+    const sid = Number(srcMatch[1]);
+    const idx = data.sources.findIndex((s) => s.id === sid);
+    if (idx === -1) throw new Error("Source not found");
+    if (method === "PUT") {
+      data.sources[idx] = { ...data.sources[idx], ...body };
+      persistStaticSandbox();
+      return data.sources[idx];
+    }
+    if (method === "DELETE") {
+      data.sources.splice(idx, 1);
+      persistStaticSandbox();
+      return null;
+    }
+  }
+
+  const digestMatch = p.match(/^\/api\/digests\/([a-z0-9_]+)$/i);
+  if (digestMatch) {
+    const raw = digestMatch[1].toLowerCase();
+    const key = raw === "3d" || raw === "72h" ? "trend_3d" : raw === "24h" ? "daily" : raw === "7d" ? "weekly" : raw;
+    const base = data.digests[key] || data.digests.trend_3d;
+    const fmt = qs.get("format") || "markdown";
+    if (fmt === "json") {
+      return {
+        ...base,
+        format: "json",
+        content: JSON.stringify({ analytics: base.analytics, clusters: base.clusters }, null, 2),
+      };
+    }
+    if (fmt === "html") {
+      return { ...base, format: "html", content: base.html_content || base.content };
+    }
+    return base;
+  }
+
+  if (p === "/api/alerts/rules" && method === "GET") return [...data.rules];
+  if (p === "/api/alerts/rules" && method === "POST") {
+    const nextId = data.rules.reduce((m, r) => Math.max(m, r.id || 0), 0) + 1;
+    const created = { id: nextId, match_count: 0, enabled: true, ...body };
+    data.rules.push(created);
+    persistStaticSandbox();
+    return created;
+  }
+  const ruleMatch = p.match(/^\/api\/alerts\/rules\/(\d+)$/);
+  if (ruleMatch) {
+    const rid = Number(ruleMatch[1]);
+    const idx = data.rules.findIndex((r) => r.id === rid);
+    if (idx === -1) throw new Error("Alert rule not found");
+    if (method === "PUT") {
+      data.rules[idx] = { ...data.rules[idx], ...body };
+      persistStaticSandbox();
+      return data.rules[idx];
+    }
+    if (method === "DELETE") {
+      data.rules.splice(idx, 1);
+      persistStaticSandbox();
+      return null;
+    }
+  }
+
+  if (p === "/api/alerts/events" && method === "GET") return [...data.events];
+  const ackMatch = p.match(/^\/api\/alerts\/events\/(\d+)\/ack$/);
+  if (ackMatch && method === "POST") {
+    const eid = Number(ackMatch[1]);
+    const ev = data.events.find((e) => e.id === eid);
+    if (ev) ev.acknowledged = true;
+    persistStaticSandbox();
+    return ev || { ok: true };
+  }
+  if (p === "/api/alerts/events/ack-all" && method === "POST") {
+    let count = 0;
+    for (const ev of data.events) {
+      if (!ev.acknowledged) {
+        ev.acknowledged = true;
+        count += 1;
+      }
+    }
+    persistStaticSandbox();
+    return { acknowledged: count };
+  }
+  if (p === "/api/alerts/evaluate" && method === "POST") {
+    return { rules_evaluated: data.rules.length, new_alerts: 0, notifications_sent: 0 };
+  }
+  if (p === "/api/alerts/rules/seed-starters" && method === "POST") {
+    return { added: 0 };
+  }
+
+  if (p === "/api/ingest" || p === "/api/demo/seed") {
+    staticCache = null;
+    await ensureStaticData();
+    return {
+      duration_seconds: 0.1,
+      sources_processed: staticCache.sources.length,
+      sources_succeeded: staticCache.sources.filter((s) => s.enabled).length,
+      sources_failed: 0,
+      new_articles: 0,
+      cves_enriched: 0,
+      clusters_built: staticCache.clusters.length,
+      articles_seeded: 0,
+    };
+  }
+
+  return {};
+}
+
 async function apiFetch(path, options = {}) {
+  if (window.ASTIC_STATIC_MODE) {
+    return staticApiFetch(path, options);
+  }
   const resp = await fetch(path, {
     credentials: "same-origin",
     headers: { "Content-Type": "application/json", ...(options.headers || {}) },
@@ -467,6 +801,21 @@ function renderSchedulerBar() {
 }
 
 function downloadMispUrl(url, fallbackName) {
+  if (window.ASTIC_STATIC_MODE) {
+    ensureStaticData().then((data) => {
+      const parsed = new URL(url, window.location.href);
+      const cid = parsed.searchParams.get("cluster_id");
+      const payload = cid && data.misp?.by_cluster?.[cid] ? data.misp.by_cluster[cid] : data.misp?.bundle || {};
+      const blob = new Blob([JSON.stringify(payload, null, 2)], { type: "application/json;charset=utf-8" });
+      const blobUrl = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = blobUrl;
+      a.download = fallbackName;
+      a.click();
+      URL.revokeObjectURL(blobUrl);
+    });
+    return;
+  }
   const a = document.createElement("a");
   a.href = url;
   a.download = fallbackName;
@@ -1847,6 +2196,21 @@ async function bootstrapApp() {
 
   state.authProviders = await apiFetch("/api/auth/providers");
   if (!state.authProviders.auth_enabled) {
+    if (window.ASTIC_STATIC_MODE) {
+      const sub = document.querySelector("#app .brand-subtitle");
+      const modeLabel = window.ASTIC_SITE_META?.source_mode === "demo" ? "Sample Snapshot" : "Live Feed Snapshot";
+      if (sub) {
+        sub.textContent = `GitHub Pages · ${modeLabel}`;
+        sub.title = `Built at ${window.ASTIC_SITE_META?.generated_at || "unknown"} via GitHub Actions`;
+      }
+      const ingestBtn = $("btn-ingest");
+      if (ingestBtn) {
+        ingestBtn.textContent = "Reload Snapshot";
+        ingestBtn.title = "GitHub Actions automatically updates live feeds every 6 hours";
+      }
+      const seedBtn = $("btn-seed-demo");
+      if (seedBtn) seedBtn.classList.add("hidden");
+    }
     showAppShell();
     await loadAll();
     return;

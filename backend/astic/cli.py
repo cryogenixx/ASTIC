@@ -32,6 +32,7 @@ from .models import (
     SourceUpdate,
 )
 from .scheduler import compute_due_sources, poll_due_sources
+from .static_site import export_static_site
 
 
 CADENCE_ALIASES = {
@@ -800,6 +801,34 @@ def users_okta_status(ctx: click.Context) -> None:
     click.echo(f"  Redirect URI:   {cfg.redirect_uri or 'Auto (<origin>/api/auth/okta/callback)'}")
     click.echo(f"  Admin Group:    {cfg.admin_group or '—'}")
     click.echo(f"  Trust Okta MFA: {cfg.trust_idp_mfa}")
+
+
+@cli.command("export-site")
+@click.option("--out", "out_dir", type=click.Path(path_type=Path), default=Path("_site"), show_default=True, help="Output directory for the static GitHub Pages bundle.")
+@click.option("--fallback-demo/--no-fallback-demo", default=True, show_default=True, help="Seed demo dataset if the database has no clusters yet.")
+@click.option("--max-clusters", default=150, show_default=True, type=int, help="Maximum clusters to include in static snapshot.")
+@click.option("--mode", "source_mode", default="live", show_default=True, type=click.Choice(["live", "demo"]), help="Snapshot mode label displayed in the hosted static test banner.")
+@click.pass_context
+def cmd_export_site(
+    ctx: click.Context,
+    out_dir: Path,
+    fallback_demo: bool,
+    max_clusters: int,
+    source_mode: str,
+) -> None:
+    """Export a self-contained static GitHub Pages site with the ASTIC UI and live JSON snapshots."""
+    db = _get_db(ctx)
+    res = export_static_site(
+        db,
+        out_dir=out_dir,
+        fallback_demo=fallback_demo,
+        max_clusters=max_clusters,
+        source_mode=source_mode,
+    )
+    click.echo(
+        f"Exported ASTIC static site ({res['source_mode']}) to {res['out_dir']}: "
+        f"{res['clusters']} clusters, {res['sources']} sources, {res['alerts']} alerts."
+    )
 
 
 @cli.command("serve")

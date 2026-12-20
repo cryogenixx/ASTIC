@@ -1,0 +1,53 @@
+name: ASTIC CI
+
+on:
+  push:
+    branches: ["main", "initial-astic"]
+  pull_request:
+    branches: ["main", "initial-astic"]
+
+permissions:
+  contents: read
+
+jobs:
+  test-and-verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install ASTIC dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e .
+
+      - name: Check built-in web UI JavaScript syntax
+        run: node --check backend/astic/static/app.js
+
+      - name: Run Python test suite
+        env:
+          PYTHONPATH: backend
+        run: python -m unittest discover -s backend/tests -v
+
+      - name: Smoke-test static GitHub Pages exporter
+        run: |
+          ./astic --db /tmp/astic-ci.db seed-demo
+          ./astic --db /tmp/astic-ci.db export-site --out /tmp/astic-site --mode demo
+          test -f /tmp/astic-site/index.html
+          test -f /tmp/astic-site/api-data/clusters.json
+          test -f /tmp/astic-site/api-data/digests.json
+          test -f /tmp/astic-site/api-data/sources.json
+          test -f /tmp/astic-site/digests/trend_3d.md
+          test -f /tmp/astic-site/digests/trend_3d.html
+          test -f /tmp/astic-site/digests/misp-bundle.json
