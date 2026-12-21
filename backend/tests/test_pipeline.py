@@ -474,6 +474,17 @@ class ASTICPipelineTests(unittest.TestCase):
         self.assertIn("185.220.101.47", attr_vals)
         self.assertNotIn("45.141.87.19", attr_vals)
 
+        recent_list = self.db.list_clusters(sort="recent", limit=20)
+        self.assertEqual(
+            [c.last_seen for c in recent_list],
+            sorted([c.last_seen for c in recent_list], reverse=True),
+        )
+        newest_list = self.db.list_clusters(sort="newest", limit=20)
+        self.assertEqual(
+            [c.first_seen for c in newest_list],
+            sorted([c.first_seen for c in newest_list], reverse=True),
+        )
+
     def test_abusech_auth_key_migration_and_open_ioc_parsers(self) -> None:
         import json
         import os

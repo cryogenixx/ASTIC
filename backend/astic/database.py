@@ -998,6 +998,7 @@ class Database:
         order_map = {
             "priority": "priority_score DESC, last_seen DESC",
             "recent": "last_seen DESC, priority_score DESC",
+            "newest": "first_seen DESC, priority_score DESC",
             "cvss": "max_cvss DESC NULLS LAST, priority_score DESC",
             "epss": "max_epss DESC NULLS LAST, priority_score DESC",
             "sources": "source_count DESC, priority_score DESC",

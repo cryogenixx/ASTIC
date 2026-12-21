@@ -753,7 +753,7 @@ def create_app(
         min_epss: float | None = Query(default=None, ge=0.0, le=1.0),
         min_priority: float | None = Query(default=None, ge=0.0, le=100.0),
         hours: int | None = Query(default=None, ge=1, le=2160),
-        sort: str = Query(default="priority", pattern="^(priority|recent|cvss|epss|sources)$"),
+        sort: str = Query(default="priority", pattern="^(priority|recent|newest|cvss|epss|sources)$"),
         limit: int = Query(default=100, ge=1, le=300),
         _auth: tuple[UserOut | None, SessionOut | None] = Depends(require_session),
     ) -> list[ClusterOut]:

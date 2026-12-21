@@ -12,6 +12,24 @@ import {
   type Stats,
 } from "./types";
 
+function formatShortDate(iso?: string | null): string {
+  if (!iso) return "—";
+  const ms = Date.parse(iso);
+  if (Number.isNaN(ms)) return iso.slice(0, 10);
+  try {
+    return new Date(ms).toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric" });
+  } catch {
+    return iso.slice(0, 10);
+  }
+}
+
+function formatUtcTimestamp(iso?: string | null): string {
+  if (!iso) return "";
+  const ms = Date.parse(iso);
+  if (Number.isNaN(ms)) return iso;
+  return new Date(ms).toISOString().replace("T", " ").slice(0, 16) + " UTC";
+}
+
 function relativeTime(iso?: string | null): string {
   if (!iso) return "—";
   const diffSec = Math.max(0, Math.floor((Date.now() - new Date(iso).getTime()) / 1000));
@@ -19,7 +37,7 @@ function relativeTime(iso?: string | null): string {
   if (diffSec < 3600) return `${Math.floor(diffSec / 60)}m ago`;
   if (diffSec < 86400) return `${Math.floor(diffSec / 3600)}h ago`;
   const days = Math.floor(diffSec / 86400);
-  return days < 30 ? `${days}d ago` : iso.slice(0, 10);
+  return days < 30 ? `${days}d ago` : formatShortDate(iso);
 }
 
 const EMPTY_SOURCE_FORM: SourcePayload = {
@@ -403,7 +421,8 @@ export default function App() {
               <label className="inline-label">Sort</label>
               <select value={sort} onChange={(e) => setSort(e.target.value)}>
                 <option value="priority">Priority Score</option>
-                <option value="recent">Most Recent</option>
+                <option value="recent">Most Recent (Updated)</option>
+                <option value="newest">First Published (Newest)</option>
                 <option value="cvss">Highest CVSS</option>
                 <option value="epss">Highest EPSS</option>
                 <option value="sources">Most Corroborated</option>
@@ -474,7 +493,13 @@ export default function App() {
                     <div className="cluster-meta-line">
                       <span>{c.source_count} source(s) ({c.article_count} item(s))</span>
                       <span>•</span>
-                      <span>Updated {relativeTime(c.last_seen)}</span>
+                      <span title={`First published / seen: ${formatUtcTimestamp(c.first_seen)}`}>
+                        First seen {formatShortDate(c.first_seen)}
+                      </span>
+                      <span>•</span>
+                      <span title={`Last updated: ${formatUtcTimestamp(c.last_seen)}`}>
+                        Updated {relativeTime(c.last_seen)}
+                      </span>
                       <span>•</span>
                       <span className="mono-meta">{c.clustering_method}</span>
                     </div>
@@ -530,6 +555,15 @@ export default function App() {
             <div className="drawer-body">
               <div>
                 <h2 className="drawer-title">{selectedCluster.title}</h2>
+                <div className="cluster-meta-line" style={{ margin: "6px 0 10px" }}>
+                  <span title={formatUtcTimestamp(selectedCluster.first_seen)}>
+                    First published: <strong>{formatShortDate(selectedCluster.first_seen)}</strong>
+                  </span>
+                  <span>•</span>
+                  <span title={formatUtcTimestamp(selectedCluster.last_seen)}>
+                    Last updated: <strong>{formatShortDate(selectedCluster.last_seen)}</strong> ({relativeTime(selectedCluster.last_seen)})
+                  </span>
+                </div>
                 <p className="muted-text" style={{ color: "var(--text-secondary)" }}>
                   {selectedCluster.summary}
                 </p>

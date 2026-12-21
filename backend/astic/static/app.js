@@ -64,6 +64,34 @@ function escapeHtml(str) {
     .replaceAll("'", "&#39;");
 }
 
+function parseTimestampMs(isoStr) {
+  if (!isoStr) return 0;
+  const ms = Date.parse(isoStr);
+  return Number.isNaN(ms) ? 0 : ms;
+}
+
+function formatShortDate(isoStr) {
+  if (!isoStr) return "—";
+  const ms = parseTimestampMs(isoStr);
+  if (!ms) return String(isoStr).slice(0, 10);
+  try {
+    return new Date(ms).toLocaleDateString(undefined, {
+      month: "short",
+      day: "numeric",
+      year: "numeric",
+    });
+  } catch {
+    return String(isoStr).slice(0, 10);
+  }
+}
+
+function formatUtcTimestamp(isoStr) {
+  if (!isoStr) return "";
+  const ms = parseTimestampMs(isoStr);
+  if (!ms) return String(isoStr);
+  return new Date(ms).toISOString().replace("T", " ").slice(0, 16) + " UTC";
+}
+
 function relativeTime(isoStr) {
   if (!isoStr) return "—";
   const dt = new Date(isoStr);
@@ -73,7 +101,7 @@ function relativeTime(isoStr) {
   if (diffSec < 86400) return `${Math.floor(diffSec / 3600)}h ago`;
   const days = Math.floor(diffSec / 86400);
   if (days < 30) return `${days}d ago`;
-  return isoStr.slice(0, 10);
+  return formatShortDate(isoStr);
 }
 
 function showBanner(message, isError = false) {
@@ -269,15 +297,30 @@ async function staticApiFetch(path, options = {}) {
     if (minEpss !== null) list = list.filter((c) => c.max_epss !== null && c.max_epss >= minEpss);
 
     if (sort === "recent") {
-      list.sort((a, b) => String(b.last_seen_at || "").localeCompare(String(a.last_seen_at || "")));
+      list.sort(
+        (a, b) =>
+          parseTimestampMs(b.last_seen || b.last_seen_at) - parseTimestampMs(a.last_seen || a.last_seen_at) ||
+          (b.priority_score ?? 0) - (a.priority_score ?? 0)
+      );
+    } else if (sort === "newest") {
+      list.sort(
+        (a, b) =>
+          parseTimestampMs(b.first_seen || b.first_seen_at || b.last_seen) -
+            parseTimestampMs(a.first_seen || a.first_seen_at || a.last_seen) ||
+          (b.priority_score ?? 0) - (a.priority_score ?? 0)
+      );
     } else if (sort === "cvss") {
-      list.sort((a, b) => (b.max_cvss ?? -1) - (a.max_cvss ?? -1));
+      list.sort((a, b) => (b.max_cvss ?? -1) - (a.max_cvss ?? -1) || (b.priority_score ?? 0) - (a.priority_score ?? 0));
     } else if (sort === "epss") {
-      list.sort((a, b) => (b.max_epss ?? -1) - (a.max_epss ?? -1));
+      list.sort((a, b) => (b.max_epss ?? -1) - (a.max_epss ?? -1) || (b.priority_score ?? 0) - (a.priority_score ?? 0));
     } else if (sort === "sources") {
-      list.sort((a, b) => (b.source_count ?? 0) - (a.source_count ?? 0));
+      list.sort((a, b) => (b.source_count ?? 0) - (a.source_count ?? 0) || (b.priority_score ?? 0) - (a.priority_score ?? 0));
     } else {
-      list.sort((a, b) => (b.priority_score ?? 0) - (a.priority_score ?? 0));
+      list.sort(
+        (a, b) =>
+          (b.priority_score ?? 0) - (a.priority_score ?? 0) ||
+          parseTimestampMs(b.last_seen) - parseTimestampMs(a.last_seen)
+      );
     }
     return list;
   }
@@ -818,7 +861,9 @@ function renderClusters() {
             <div class="cluster-meta-line">
               <span>${c.source_count} ${c.source_count === 1 ? "source" : "sources"} (${c.article_count} ${c.article_count === 1 ? "item" : "items"})</span>
               <span>•</span>
-              <span>Updated ${relativeTime(c.last_seen)}</span>
+              <span title="First published / seen: ${escapeHtml(formatUtcTimestamp(c.first_seen))}">First seen ${escapeHtml(formatShortDate(c.first_seen))}</span>
+              <span>•</span>
+              <span title="Last updated: ${escapeHtml(formatUtcTimestamp(c.last_seen))}">Updated ${relativeTime(c.last_seen)}</span>
               <span>•</span>
               <span class="mono-meta">${escapeHtml(c.clustering_method)}</span>
             </div>
@@ -923,7 +968,7 @@ async function openClusterDrawer(clusterId) {
       <div class="article-item">
         <div class="article-item-head">
           <span class="article-source">${escapeHtml(a.source_name)}</span>
-          <span>${escapeHtml(CATEGORY_LABELS[a.source_category] || a.source_category)} • ${relativeTime(a.published_at)}</span>
+          <span title="${escapeHtml(formatUtcTimestamp(a.published_at))}">${escapeHtml(CATEGORY_LABELS[a.source_category] || a.source_category)} • ${escapeHtml(formatShortDate(a.published_at))} (${relativeTime(a.published_at)})</span>
         </div>
         <a class="article-item-title" href="${escapeHtml(a.url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(a.title)}</a>
         <p class="article-item-summary">${escapeHtml(a.summary)}</p>
@@ -938,6 +983,11 @@ async function openClusterDrawer(clusterId) {
         ${cluster.has_kev ? `<span class="kev-pill">CISA KEV</span>` : ""}
       </div>
       <h2 class="drawer-title">${escapeHtml(cluster.title)}</h2>
+      <div class="cluster-meta-line" style="margin:6px 0 10px">
+        <span title="${escapeHtml(formatUtcTimestamp(cluster.first_seen))}">First published: <strong>${escapeHtml(formatShortDate(cluster.first_seen))}</strong></span>
+        <span>•</span>
+        <span title="${escapeHtml(formatUtcTimestamp(cluster.last_seen))}">Last updated: <strong>${escapeHtml(formatShortDate(cluster.last_seen))}</strong> (${relativeTime(cluster.last_seen)})</span>
+      </div>
       <p style="margin:0;color:var(--text-secondary)">${escapeHtml(cluster.summary)}</p>
     </div>
 
