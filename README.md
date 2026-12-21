@@ -110,15 +110,64 @@ ASTIC aggregates **35 curated cybersecurity RSS/Atom/RDF/JSON/text feeds** acros
 ./astic alerts ack --all
 ```
 
-Ready-to-use `cron` and `systemd` timer templates are included under `deploy/` (`deploy/astic.cron`, `deploy/astic-poll.service`, `deploy/astic-poll.timer`).
+Ready-to-use `cron` and `systemd` timer templates are included under `deploy/` (`deploy/astic.cron`, `deploy/astic-poll.service`, `deploy/astic-poll.timer`), and a ready-to-copy environment template is provided in `.env.example`.
 
-### 5. GitHub Actions Automation & Live Demo (GitHub Pages)
+### 5. Setting Up abuse.ch Community API Feeds (`Auth-Key`)
+
+abuse.ch retired its legacy keyless file exports (`HTTP 410 Gone`). All three abuse.ch feeds in ASTIC (**ThreatFox**, **URLhaus**, and **MalwareBazaar**) use the official **Community API v1** endpoints and share a single free **`Auth-Key`** sent strictly via the `Auth-Key` HTTP header (never embedded in feed URLs):
+
+| Feed in ASTIC | Official API v1 Endpoint | Request Method | Default IOC TTL |
+| :--- | :--- | :--- | :---: |
+| `abuse.ch ThreatFox Recent IOCs` | `https://threatfox-api.abuse.ch/api/v1/` | `POST` JSON (`get_iocs`, last 3d) | 7d IP / 14d URL / 30d Domain & Hash |
+| `abuse.ch URLhaus Malicious URLs` | `https://urlhaus-api.abuse.ch/v1/urls/recent/limit/100/` | `GET` | 14d URL |
+| `abuse.ch MalwareBazaar Recent Hashes` | `https://mb-api.abuse.ch/api/v1/` | `POST` form (`get_recent`, 100) | 30d SHA256 |
+
+> **Out-of-the-box behavior:** Without an `Auth-Key`, these three feeds stay disabled by default so keyless installs don't log `401`/`410` errors, while **OpenPhish**, **Emerging Threats Compromised IPs**, and **LOLDrivers** continue ingesting live expiring IOCs with zero keys required.
+
+#### Step 1 — Generate your free abuse.ch Auth-Key
+1. Sign in to the **abuse.ch Authentication Portal** at https://auth.abuse.ch/ (connect at least one backup login provider such as GitHub, Google, or LinkedIn and click **Save profile**).
+2. Under the **Optional** section of your profile, click **Generate Key** to create your personal `Auth-Key`.
+3. Review the [abuse.ch Fair Use Principles](https://abuse.ch/)—personal/non-commercial use is covered by the free Community Auth-Key; commercial or MSSP redistribution requires a Spamhaus/abuse.ch commercial subscription.
+
+#### Step 2 — Configure `ASTIC_ABUSECH_AUTH_KEY`
+
+- **Local / CLI:**
+  ```bash
+  export ASTIC_ABUSECH_AUTH_KEY="your-abusech-auth-key"
+  ./astic ingest
+  ```
+- **Self-hosted VM (`systemd` / Lightsail / Linux server):**
+  ```bash
+  cp .env.example .env
+  chmod 600 .env
+  # Edit .env and set ASTIC_ABUSECH_AUTH_KEY=your-abusech-auth-key
+  ```
+  `deploy/astic-poll.service` automatically loads `.env` via `EnvironmentFile=-/home/antigravity/astic/.env`. Never commit `.env` (it is already ignored by `.gitignore`).
+- **GitHub Actions & GitHub Pages demo:**
+  1. Open your repository on GitHub → **Settings → Secrets and variables → Actions**.
+  2. Click **New repository secret**, name it `ASTIC_ABUSECH_AUTH_KEY`, and paste your key.
+  3. On the next scheduled 6-hour run (or manual **Run workflow** dispatch), `.github/workflows/update-intelligence.yml` automatically passes the secret and enables all three abuse.ch feeds.
+
+#### Step 3 — Verify ingestion
+```bash
+# Test connectivity using the Auth-Key header
+./astic sources test "https://threatfox-api.abuse.ch/api/v1/" --feed-type threatfox_json
+./astic sources test "https://urlhaus-api.abuse.ch/v1/urls/recent/limit/100/" --feed-type urlhaus_json
+./astic sources test "https://mb-api.abuse.ch/api/v1/" --feed-type malwarebazaar_json
+
+# Auto-enable the 3 feeds (if previously disabled) and ingest live IOCs
+PYTHONPATH=backend python3 -c "from astic.database import Database; Database().reset_default_sources()"
+./astic ingest
+./astic iocs list
+```
+
+### 6. GitHub Actions Automation & Live Demo (GitHub Pages)
 
 - **Live Demo Site:** https://cryogenixx.github.io/ASTIC/ *(auto-refreshed every 6 hours from live feeds; edits to sources, IOCs, watchlists, and Org Watch Profile are saved locally in your browser sandbox)*
 - **`.github/workflows/ci.yml` (`ASTIC CI`):** Verifies built-in UI JavaScript syntax, runs the Python unit test suite, and smoke-tests the static snapshot exporter on every push and PR.
-- **`.github/workflows/update-intelligence.yml` (`Update Intelligence & Deploy GitHub Pages`):** Runs every 6 hours (`cron: "0 */6 * * *"`) or on manual dispatch, caches `data/astic.db` for 3-day/weekly trend continuity, ingests all 33 live feeds, evaluates watchlist alerts, posts a Top-5 threat summary, uploads `astic-digests` and `astic-snapshot` artifacts, and deploys the updated demo snapshot to GitHub Pages.
+- **`.github/workflows/update-intelligence.yml` (`Update Intelligence & Deploy GitHub Pages`):** Runs every 6 hours (`cron: "0 */6 * * *"`) or on manual dispatch, caches `data/astic.db` for 3-day/weekly trend continuity, ingests all 35 curated feeds (automatically enabling ThreatFox, URLhaus, and MalwareBazaar when `ASTIC_ABUSECH_AUTH_KEY` is set as a repository secret), evaluates watchlist alerts, posts a Top-5 threat summary, uploads `astic-digests` and `astic-snapshot` artifacts, and deploys the updated demo snapshot to GitHub Pages.
 
-### 6. Authentication, Per-User Sessions, TOTP MFA & Okta OIDC SSO
+### 7. Authentication, Per-User Sessions, TOTP MFA & Okta OIDC SSO
 
 ASTIC protects all API and web routes with per-user `HttpOnly` sessions by default (`ASTIC_AUTH_ENABLED=true`):
 
@@ -139,7 +188,7 @@ ASTIC protects all API and web routes with per-user `HttpOnly` sessions by defau
 ./astic users okta-status
 ```
 
-### 7. Run the Web Dashboard
+### 8. Run the Web Dashboard
 
 **Option A — Instant built-in UI (served directly by FastAPI, with automatic background polling & auth):**
 

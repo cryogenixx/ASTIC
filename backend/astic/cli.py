@@ -5,6 +5,7 @@ import sqlite3
 import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import get_args
 
 import click
 import uvicorn
@@ -29,12 +30,15 @@ from .models import (
     AlertRuleCreate,
     BriefingRequest,
     CATEGORY_LABELS,
+    FeedType,
     IOCCreate,
     SourceCreate,
     SourceUpdate,
 )
 from .scheduler import compute_due_sources, poll_due_sources
 from .static_site import export_static_site
+
+FEED_TYPE_CHOICES = list(get_args(FeedType))
 
 
 CADENCE_ALIASES = {
@@ -343,7 +347,7 @@ def sources_list(ctx: click.Context, category: str | None, json_out: bool) -> No
     show_default=True,
     type=click.Choice(list(CATEGORY_LABELS.keys())),
 )
-@click.option("--feed-type", default="rss", show_default=True, type=click.Choice(["rss", "cisa_kev_json"]))
+@click.option("--feed-type", default="rss", show_default=True, type=click.Choice(FEED_TYPE_CHOICES))
 @click.option("--trust-weight", default=1.0, show_default=True, type=float)
 @click.option("--interval", default=60, show_default=True, type=int, help="Polling interval in minutes.")
 @click.option("--tags", default="", help="Comma-separated tags.")
@@ -436,7 +440,7 @@ def sources_remove(ctx: click.Context, source_id: int) -> None:
 
 @cmd_sources.command("test")
 @click.argument("url")
-@click.option("--feed-type", default="rss", type=click.Choice(["rss", "cisa_kev_json"]))
+@click.option("--feed-type", default="rss", type=click.Choice(FEED_TYPE_CHOICES))
 def sources_test(url: str, feed_type: str) -> None:
     res = test_feed(url, feed_type=feed_type)
     if not res.ok:
