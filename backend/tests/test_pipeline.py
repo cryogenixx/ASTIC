@@ -474,6 +474,92 @@ class ASTICPipelineTests(unittest.TestCase):
         self.assertIn("185.220.101.47", attr_vals)
         self.assertNotIn("45.141.87.19", attr_vals)
 
+    def test_abusech_auth_key_migration_and_open_ioc_parsers(self) -> None:
+        import json
+        import os
+        from astic.ingestion import test_feed
+        from astic.intel_feeds import (
+            parse_malwarebazaar_json,
+            parse_text_ip_list,
+            parse_text_url_list,
+        )
+
+        # 1. Keyless open IOC parsers (Emerging Threats IPs + OpenPhish URLs)
+        _, _, ip_iocs = parse_text_ip_list(
+            b"# comment\n198.51.100.10\n198.51.100.10\n999.1.1.1\n203.0.113.55 # inline\n",
+            source_name="Emerging Threats Compromised IPs",
+            source_url="https://rules.emergingthreats.net/blockrules/compromised-ips.txt",
+        )
+        self.assertEqual([i.value for i in ip_iocs], ["198.51.100.10", "203.0.113.55"])
+        self.assertEqual(ip_iocs[0].ttl_days, 7)
+
+        _, _, url_iocs = parse_text_url_list(
+            b"# OpenPhish\nhttps://phish.example/login\nnot-a-url\nhttp://steal.example/sso\n",
+            source_name="OpenPhish Community Phishing URLs",
+            source_url="https://openphish.com/feed.txt",
+        )
+        self.assertEqual(len(url_iocs), 2)
+        self.assertEqual(url_iocs[0].ttl_days, 14)
+        self.assertIn("T1566.002", url_iocs[0].mitre_techniques)
+
+        # 2. MalwareBazaar Community API v1 JSON parsing & auth error detection
+        _, _, mb_json_iocs = parse_malwarebazaar_json(
+            json.dumps(
+                {
+                    "query_status": "ok",
+                    "data": [
+                        {
+                            "sha256_hash": "c" * 64,
+                            "signature": "LummaStealer",
+                            "first_seen": "2026-12-20 12:00:00",
+                            "tags": ["lumma", "exe"],
+                        }
+                    ],
+                }
+            ).encode()
+        )
+        self.assertEqual(len(mb_json_iocs), 1)
+        self.assertEqual(mb_json_iocs[0].malware_family, "LummaStealer")
+        self.assertEqual(mb_json_iocs[0].ttl_days, 30)
+
+        with self.assertRaises(ValueError):
+            parse_malwarebazaar_json(json.dumps({"query_status": "no_api_key"}).encode())
+
+        # 3. Missing Auth-Key guard & retired legacy export guard
+        prev_key = os.environ.pop("ASTIC_ABUSECH_AUTH_KEY", None)
+        try:
+            res_missing = test_feed("https://threatfox-api.abuse.ch/api/v1/", "threatfox_json")
+            self.assertFalse(res_missing.ok)
+            self.assertIn("ASTIC_ABUSECH_AUTH_KEY", res_missing.error or "")
+
+            res_legacy = test_feed("https://urlhaus.abuse.ch/downloads/json_recent/", "urlhaus_json")
+            self.assertFalse(res_legacy.ok)
+            self.assertIn("HTTP 410", res_legacy.error or "")
+
+            # 4. Automatic migration of cached DB legacy abuse.ch URLs in reset_default_sources
+            with self.db.connect() as conn:
+                conn.execute(
+                    "DELETE FROM sources WHERE url = 'https://threatfox-api.abuse.ch/api/v1/'"
+                )
+                conn.execute(
+                    """
+                    INSERT INTO sources
+                    (name, url, category, feed_type, enabled, trust_weight, poll_interval_minutes, tags_json, created_at)
+                    VALUES ('Legacy TF', 'https://threatfox.abuse.ch/export/json/recent/', 'tradecraft', 'threatfox_json', 1, 1.2, 60, '[]', '2026-12-01T00:00:00Z')
+                    """
+                )
+            self.db.reset_default_sources()
+            sources = self.db.list_sources()
+            urls = {s.url: s for s in sources}
+            self.assertNotIn("https://threatfox.abuse.ch/export/json/recent/", urls)
+            self.assertIn("https://threatfox-api.abuse.ch/api/v1/", urls)
+            self.assertFalse(urls["https://threatfox-api.abuse.ch/api/v1/"].enabled)
+            self.assertIn("https://openphish.com/feed.txt", urls)
+            self.assertTrue(urls["https://openphish.com/feed.txt"].enabled)
+        finally:
+            if prev_key is not None:
+                os.environ["ASTIC_ABUSECH_AUTH_KEY"] = prev_key
+
 
 if __name__ == "__main__":
     unittest.main()

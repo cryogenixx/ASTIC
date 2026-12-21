@@ -336,17 +336,19 @@ class Database:
             if count == 0 and not seeded:
                 now = utc_now_iso()
                 for feed in DEFAULT_FEEDS:
+                    enabled_val = 1 if self._default_feed_enabled(feed) else 0
                     conn.execute(
                         """
                         INSERT OR IGNORE INTO sources
                         (name, url, category, feed_type, enabled, trust_weight, poll_interval_minutes, tags_json, created_at)
-                        VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         (
                             feed["name"],
                             feed["url"],
                             feed["category"],
                             feed["feed_type"],
+                            enabled_val,
                             feed["trust_weight"],
                             feed["poll_interval_minutes"],
                             json.dumps(feed.get("tags", [])),
@@ -356,6 +358,65 @@ class Database:
                 conn.execute(
                     "INSERT OR REPLACE INTO metadata (key, value) VALUES ('defaults_seeded', ?)",
                     (now,),
+                )
+            else:
+                self._migrate_retired_abusech_sources(conn)
+
+    @staticmethod
+    def _has_abusech_auth_key() -> bool:
+        import os
+        return bool(
+            os.environ.get("ASTIC_ABUSECH_AUTH_KEY")
+            or os.environ.get("ABUSECH_AUTH_KEY")
+            or settings.abusech_auth_key
+        )
+
+    def _default_feed_enabled(self, feed: dict[str, Any]) -> bool:
+        if feed.get("requires_auth_key") == "abusech":
+            return self._has_abusech_auth_key()
+        return bool(feed.get("enabled", True))
+
+    def _migrate_retired_abusech_sources(self, conn: sqlite3.Connection) -> None:
+        """Migrate retired keyless abuse.ch legacy export URLs to authenticated Community API v1 endpoints."""
+        has_key = self._has_abusech_auth_key()
+        migrations = [
+            (
+                "https://threatfox.abuse.ch/export/json/recent/",
+                "https://threatfox-api.abuse.ch/api/v1/",
+                "threatfox_json",
+            ),
+            (
+                "https://urlhaus.abuse.ch/downloads/json_recent/",
+                "https://urlhaus-api.abuse.ch/v1/urls/recent/limit/100/",
+                "urlhaus_json",
+            ),
+            (
+                "https://bazaar.abuse.ch/export/csv/recent/",
+                "https://mb-api.abuse.ch/api/v1/",
+                "malwarebazaar_json",
+            ),
+        ]
+        for old_url, new_url, new_type in migrations:
+            existing_old = conn.execute("SELECT id FROM sources WHERE url = ?", (old_url,)).fetchone()
+            if not existing_old:
+                continue
+            existing_new = conn.execute("SELECT id FROM sources WHERE url = ?", (new_url,)).fetchone()
+            if existing_new:
+                conn.execute("DELETE FROM sources WHERE id = ?", (existing_old["id"],))
+            else:
+                conn.execute(
+                    """
+                    UPDATE sources
+                    SET url = ?, feed_type = ?, enabled = ?, last_status = NULL, last_error = NULL
+                    WHERE id = ?
+                    """,
+                    (new_url, new_type, 1 if has_key else 0, existing_old["id"]),
+                )
+        if has_key:
+            for _, new_url, _ in migrations:
+                conn.execute(
+                    "UPDATE sources SET enabled = 1 WHERE url = ? AND enabled = 0 AND last_error IS NULL",
+                    (new_url,),
                 )
 
     # ---- Metadata ----
@@ -531,18 +592,21 @@ class Database:
         now = utc_now_iso()
         added = 0
         with self.connect() as conn:
+            self._migrate_retired_abusech_sources(conn)
             for feed in DEFAULT_FEEDS:
+                enabled_val = 1 if self._default_feed_enabled(feed) else 0
                 cur = conn.execute(
                     """
                     INSERT OR IGNORE INTO sources
                     (name, url, category, feed_type, enabled, trust_weight, poll_interval_minutes, tags_json, created_at)
-                    VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         feed["name"],
                         feed["url"],
                         feed["category"],
                         feed["feed_type"],
+                        enabled_val,
                         feed["trust_weight"],
                         feed["poll_interval_minutes"],
                         json.dumps(feed.get("tags", [])),

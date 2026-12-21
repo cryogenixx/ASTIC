@@ -56,6 +56,8 @@ jobs:
       - name: Ingest live CTI RSS/KEV/IOC/Adversary feeds and enrich CVEs
         if: ${{ inputs.skip_live_ingest != true }}
         continue-on-error: true
+        env:
+          ASTIC_ABUSECH_AUTH_KEY: ${{ secrets.ASTIC_ABUSECH_AUTH_KEY }}
         run: |
           mkdir -p data
           PYTHONPATH=backend python -c "from astic.database import Database; print('Added default feeds:', Database().reset_default_sources())"

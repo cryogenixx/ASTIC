@@ -233,13 +233,25 @@ def parse_lolrmm_json(
     return "LOLRMM Abused RMM Tools List", entries
 
 
+def _check_abusech_query_status(payload: Any, service_name: str) -> None:
+    if isinstance(payload, dict):
+        qs = str(payload.get("query_status") or "").strip().lower()
+        if qs and qs not in ("ok", "no_result", "no_results"):
+            if qs in ("no_api_key", "unauthorized", "invalid_api_key", "user_blacklisted"):
+                raise ValueError(
+                    f"{service_name} rejected request ({qs}): set ASTIC_ABUSECH_AUTH_KEY from https://auth.abuse.ch/"
+                )
+            raise ValueError(f"{service_name} API error: {qs}")
+
+
 def parse_threatfox_json(
     raw_bytes: bytes,
     *,
     max_items: int = 100,
 ) -> tuple[str, list[dict[str, str]], list[IOCCreate]]:
-    """Parse abuse.ch ThreatFox recent JSON export into short-lived expiring IOCs."""
+    """Parse abuse.ch ThreatFox API v1 or recent JSON export into short-lived expiring IOCs."""
     payload = json.loads(raw_bytes.decode("utf-8", errors="replace"))
+    _check_abusech_query_status(payload, "abuse.ch ThreatFox")
     items: list[dict[str, Any]] = []
     if isinstance(payload, dict):
         for val in payload.values():
@@ -252,7 +264,7 @@ def parse_threatfox_json(
 
     iocs: list[IOCCreate] = []
     for item in items[:max_items]:
-        ioc_type, norm_val = _normalize_threatfox_ioc(item.get("ioc_type", ""), item.get("ioc_value", ""))
+        ioc_type, norm_val = _normalize_threatfox_ioc(item.get("ioc_type", ""), item.get("ioc_value") or item.get("ioc", ""))
         if not ioc_type or not norm_val:
             continue
         confidence = int(item.get("confidence_level") or 75)
@@ -285,8 +297,9 @@ def parse_urlhaus_json(
     *,
     max_items: int = 80,
 ) -> tuple[str, list[dict[str, str]], list[IOCCreate]]:
-    """Parse abuse.ch URLhaus recent JSON export into 14-day expiring URL IOCs."""
+    """Parse abuse.ch URLhaus API v1 or recent JSON export into 14-day expiring URL IOCs."""
     payload = json.loads(raw_bytes.decode("utf-8", errors="replace"))
+    _check_abusech_query_status(payload, "abuse.ch URLhaus")
     items: list[dict[str, Any]] = []
     if isinstance(payload, dict):
         for val in payload.values():
@@ -304,7 +317,7 @@ def parse_urlhaus_json(
         conf = 85 if status == "online" else 55
         tags = [str(t).strip().lower() for t in (item.get("tags") or []) if str(t).strip()]
         malware = tags[0].title() if tags else str(item.get("threat") or "Malware Download")
-        first_seen = _norm_ts(item.get("dateadded"))
+        first_seen = _norm_ts(item.get("date_added") or item.get("dateadded"))
         iocs.append(
             IOCCreate(
                 ioc_type="url",
@@ -314,7 +327,7 @@ def parse_urlhaus_json(
                 attack_vector="C2 & Malware Tradecraft",
                 mitre_techniques=["T1105"],
                 source_name="abuse.ch URLhaus",
-                reference_url=str(item.get("urlhaus_link") or "https://urlhaus.abuse.ch/").strip(),
+                reference_url=str(item.get("urlhaus_reference") or item.get("urlhaus_link") or "https://urlhaus.abuse.ch/").strip(),
                 tags=sorted(set(["urlhaus", "abuse-ch", *tags])),
                 first_seen_at=first_seen,
                 ttl_days=14,
@@ -360,6 +373,136 @@ def parse_malwarebazaar_csv(
         if len(iocs) >= max_items:
             break
     return "abuse.ch MalwareBazaar Recent Hashes", [], iocs
+
+
+def parse_malwarebazaar_json(
+    raw_bytes: bytes,
+    *,
+    max_items: int = 80,
+) -> tuple[str, list[dict[str, str]], list[IOCCreate]]:
+    """Parse abuse.ch MalwareBazaar Community API v1 JSON (or fall back to CSV) into 30-day SHA256 IOCs."""
+    text = raw_bytes.decode("utf-8", errors="replace").lstrip()
+    if not text.startswith("{") and not text.startswith("["):
+        return parse_malwarebazaar_csv(raw_bytes, max_items=max_items)
+    payload = json.loads(text)
+    _check_abusech_query_status(payload, "abuse.ch MalwareBazaar")
+    rows = payload.get("data", []) if isinstance(payload, dict) else (payload if isinstance(payload, list) else [])
+    iocs: list[IOCCreate] = []
+    for item in rows[:max_items]:
+        if not isinstance(item, dict):
+            continue
+        sha256 = str(item.get("sha256_hash") or "").strip().lower()
+        if not SHA256_RE.match(sha256):
+            continue
+        sig = str(item.get("signature") or "").strip()
+        malware = None if sig.lower() in ("n/a", "none", "") else sig
+        raw_tags = item.get("tags") or []
+        if isinstance(raw_tags, str):
+            raw_tags = [t.strip() for t in raw_tags.split(",") if t.strip()]
+        tags = [str(t).strip().lower() for t in raw_tags if str(t).strip()]
+        iocs.append(
+            IOCCreate(
+                ioc_type="sha256",
+                value=sha256,
+                confidence=80 if malware else 68,
+                malware_family=malware or str(item.get("file_type_mime") or "Malware Sample"),
+                attack_vector="C2 & Malware Tradecraft",
+                mitre_techniques=["T1204"],
+                source_name="abuse.ch MalwareBazaar",
+                reference_url=f"https://bazaar.abuse.ch/sample/{sha256}/",
+                tags=sorted(set(["malwarebazaar", "abuse-ch", *tags, *((malware.lower(),) if malware else ())])),
+                first_seen_at=_norm_ts(item.get("first_seen")),
+                ttl_days=30,
+            )
+        )
+    return "abuse.ch MalwareBazaar Recent Hashes", [], iocs
+
+
+def parse_text_ip_list(
+    raw_bytes: bytes,
+    *,
+    source_name: str = "Open IP Blocklist",
+    source_url: str = "",
+    max_items: int = 80,
+) -> tuple[str, list[dict[str, str]], list[IOCCreate]]:
+    """Parse newline-delimited IPv4 threat lists (e.g. Emerging Threats, CINS Army) into 7-day expiring IOCs."""
+    text = raw_bytes.decode("utf-8", errors="replace")
+    now = utc_now_iso()
+    seen: set[str] = set()
+    iocs: list[IOCCreate] = []
+    for line in text.splitlines():
+        cleaned = line.split("#", 1)[0].strip()
+        if not cleaned:
+            continue
+        token = cleaned.split()[0].strip()
+        m = IPV4_PORT_RE.match(token)
+        if not m:
+            continue
+        ip = m.group(1)
+        octets = ip.split(".")
+        if any(int(o) > 255 for o in octets) or ip in seen:
+            continue
+        seen.add(ip)
+        iocs.append(
+            IOCCreate(
+                ioc_type="ip",
+                value=ip,
+                confidence=72,
+                malware_family="Compromised / Malicious Host",
+                attack_vector="C2 & Malware Tradecraft",
+                mitre_techniques=["T1071"],
+                source_name=source_name,
+                reference_url=source_url or None,
+                tags=["ip-blocklist", "open-ioc"],
+                first_seen_at=now,
+                ttl_days=7,
+            )
+        )
+        if len(iocs) >= max_items:
+            break
+    return source_name, [], iocs
+
+
+def parse_text_url_list(
+    raw_bytes: bytes,
+    *,
+    source_name: str = "Open URL Threat Feed",
+    source_url: str = "",
+    max_items: int = 80,
+) -> tuple[str, list[dict[str, str]], list[IOCCreate]]:
+    """Parse newline-delimited malicious/phishing URL feeds (e.g. OpenPhish) into 14-day expiring IOCs."""
+    text = raw_bytes.decode("utf-8", errors="replace")
+    now = utc_now_iso()
+    seen: set[str] = set()
+    iocs: list[IOCCreate] = []
+    is_phish = "phish" in source_name.lower() or "openphish" in source_url.lower()
+    for line in text.splitlines():
+        cleaned = line.strip()
+        if not cleaned or cleaned.startswith("#"):
+            continue
+        if not (cleaned.startswith("http://") or cleaned.startswith("https://")):
+            continue
+        if cleaned in seen:
+            continue
+        seen.add(cleaned)
+        iocs.append(
+            IOCCreate(
+                ioc_type="url",
+                value=cleaned,
+                confidence=80 if is_phish else 72,
+                malware_family="Phishing Lure" if is_phish else "Malicious URL",
+                attack_vector="Phishing & Identity / AiTM" if is_phish else "C2 & Malware Tradecraft",
+                mitre_techniques=["T1566.002"] if is_phish else ["T1105"],
+                source_name=source_name,
+                reference_url=source_url or None,
+                tags=["openphish", "phishing", "open-ioc"] if is_phish else ["url-feed", "open-ioc"],
+                first_seen_at=now,
+                ttl_days=14,
+            )
+        )
+        if len(iocs) >= max_items:
+            break
+    return source_name, [], iocs
 
 
 def check_hudson_rock_domain(db: Database, domain: str) -> dict[str, Any]:

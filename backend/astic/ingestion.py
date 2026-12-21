@@ -21,7 +21,10 @@ from .intel_feeds import (
     parse_loldrivers_json,
     parse_lolrmm_json,
     parse_malwarebazaar_csv,
+    parse_malwarebazaar_json,
     parse_ransomware_live_json,
+    parse_text_ip_list,
+    parse_text_url_list,
     parse_threatfox_json,
     parse_urlhaus_json,
 )
@@ -222,13 +225,79 @@ def parse_cisa_kev_json(
     return str(payload.get("title") or "CISA Known Exploited Vulnerabilities"), entries, kev_map
 
 
+def _resolve_abusech_auth_key() -> str | None:
+    import os
+    return (
+        os.environ.get("ASTIC_ABUSECH_AUTH_KEY")
+        or os.environ.get("ABUSECH_AUTH_KEY")
+        or settings.abusech_auth_key
+        or None
+    )
+
+
+def _request_feed(
+    pool: urllib3.PoolManager,
+    url: str,
+    feed_type: str,
+) -> tuple[urllib3.BaseHTTPResponse | None, str | None]:
+    """Fetch a feed URL, applying abuse.ch Community API v1 Auth-Key headers and POST payloads when required."""
+    lower_url = url.lower()
+    is_abusech_api = any(
+        host in lower_url
+        for host in ("threatfox-api.abuse.ch", "urlhaus-api.abuse.ch", "mb-api.abuse.ch")
+    )
+    is_legacy_abusech_export = any(
+        legacy in lower_url
+        for legacy in (
+            "threatfox.abuse.ch/export/",
+            "urlhaus.abuse.ch/downloads/",
+            "bazaar.abuse.ch/export/",
+        )
+    )
+    if is_legacy_abusech_export:
+        return None, (
+            "Legacy keyless abuse.ch file export was retired (HTTP 410). "
+            "Switch to the Community API v1 endpoint and set ASTIC_ABUSECH_AUTH_KEY from https://auth.abuse.ch/"
+        )
+
+    headers: dict[str, str] = {}
+    if is_abusech_api:
+        auth_key = _resolve_abusech_auth_key()
+        if not auth_key:
+            return None, (
+                "Requires free abuse.ch Auth-Key (set ASTIC_ABUSECH_AUTH_KEY from https://auth.abuse.ch/)"
+            )
+        headers["Auth-Key"] = auth_key
+
+    if feed_type == "threatfox_json" and "threatfox-api.abuse.ch" in lower_url:
+        headers["Content-Type"] = "application/json"
+        body = json.dumps({"query": "get_iocs", "days": 3}).encode("utf-8")
+        resp = pool.request("POST", url, body=body, headers=headers)
+    elif feed_type in ("malwarebazaar_json", "malwarebazaar_csv") and "mb-api.abuse.ch" in lower_url:
+        resp = pool.request(
+            "POST",
+            url,
+            fields={"query": "get_recent", "selector": "100"},
+            encode_multipart=False,
+            headers=headers,
+        )
+    else:
+        resp = pool.request("GET", url, headers=headers or None)
+
+    if resp.status == 401 and is_abusech_api:
+        return None, "HTTP 401 Unauthorized from abuse.ch API — verify ASTIC_ABUSECH_AUTH_KEY (https://auth.abuse.ch/)"
+    if resp.status >= 400:
+        return None, f"HTTP {resp.status}"
+    return resp, None
+
+
 def test_feed(url: str, feed_type: str = "rss") -> FeedTestResponse:
     """Fetch and parse a candidate feed URL to verify validity before saving."""
     pool = _http_pool()
     try:
-        resp = pool.request("GET", url)
-        if resp.status >= 400:
-            return FeedTestResponse(ok=False, error=f"HTTP {resp.status} while fetching feed")
+        resp, req_err = _request_feed(pool, url, feed_type)
+        if req_err or resp is None:
+            return FeedTestResponse(ok=False, error=req_err or "Failed to fetch feed")
         if feed_type == "cisa_kev_json":
             title, entries, _ = parse_cisa_kev_json(resp.data, max_items=5)
             samples = [e["title"] for e in entries[:4]]
@@ -253,9 +322,21 @@ def test_feed(url: str, feed_type: str = "rss") -> FeedTestResponse:
             title, _, iocs = parse_urlhaus_json(resp.data, max_items=10)
             samples = [f"[url] {i.value[:70]}" for i in iocs[:4]]
             count = len(iocs)
+        elif feed_type == "malwarebazaar_json":
+            title, _, iocs = parse_malwarebazaar_json(resp.data, max_items=10)
+            samples = [f"[sha256] {i.value[:20]}... ({i.malware_family or 'Malware'})" for i in iocs[:4]]
+            count = len(iocs)
         elif feed_type == "malwarebazaar_csv":
             title, _, iocs = parse_malwarebazaar_csv(resp.data, max_items=10)
             samples = [f"[sha256] {i.value[:20]}... ({i.malware_family or 'Malware'})" for i in iocs[:4]]
+            count = len(iocs)
+        elif feed_type == "text_ip_list":
+            title, _, iocs = parse_text_ip_list(resp.data, source_url=url, max_items=10)
+            samples = [f"[ip] {i.value}" for i in iocs[:4]]
+            count = len(iocs)
+        elif feed_type == "text_url_list":
+            title, _, iocs = parse_text_url_list(resp.data, source_url=url, max_items=10)
+            samples = [f"[url] {i.value[:70]}" for i in iocs[:4]]
             count = len(iocs)
         else:
             title, entries = parse_xml_feed(resp.data, max_items=5)
@@ -283,10 +364,10 @@ def _fetch_single_source(
     str | None,
 ]:
     try:
-        resp = pool.request("GET", source.url)
-        if resp.status >= 400:
-            return source, [], None, [], [], f"HTTP {resp.status}"
         ft = source.feed_type
+        resp, req_err = _request_feed(pool, source.url, ft)
+        if req_err or resp is None:
+            return source, [], None, [], [], req_err or "Failed to fetch feed"
         if ft == "cisa_kev_json":
             _, entries, kev_map = parse_cisa_kev_json(resp.data)
             return source, entries, kev_map, [], [], None
@@ -305,8 +386,17 @@ def _fetch_single_source(
         if ft == "urlhaus_json":
             _, entries, iocs = parse_urlhaus_json(resp.data)
             return source, entries, None, iocs, [], None
+        if ft == "malwarebazaar_json":
+            _, entries, iocs = parse_malwarebazaar_json(resp.data)
+            return source, entries, None, iocs, [], None
         if ft == "malwarebazaar_csv":
             _, entries, iocs = parse_malwarebazaar_csv(resp.data)
+            return source, entries, None, iocs, [], None
+        if ft == "text_ip_list":
+            _, entries, iocs = parse_text_ip_list(resp.data, source_name=source.name, source_url=source.url)
+            return source, entries, None, iocs, [], None
+        if ft == "text_url_list":
+            _, entries, iocs = parse_text_url_list(resp.data, source_name=source.name, source_url=source.url)
             return source, entries, None, iocs, [], None
         _, entries = parse_xml_feed(resp.data)
         return source, entries, None, [], [], None

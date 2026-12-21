@@ -20,6 +20,7 @@ class Settings:
 
     # Optional external API keys (all core features work without them)
     nvd_api_key: str | None = None
+    abusech_auth_key: str | None = None
     llm_api_key: str | None = None
     llm_base_url: str = "https://api.openai.com/v1"
     llm_model: str = "gpt-4o-mini"
@@ -76,6 +77,7 @@ class Settings:
                 "ASTIC/0.1 (+https://astic.local; CTI-Aggregator)",
             ),
             nvd_api_key=os.environ.get("ASTIC_NVD_API_KEY") or os.environ.get("NVD_API_KEY"),
+            abusech_auth_key=os.environ.get("ASTIC_ABUSECH_AUTH_KEY") or os.environ.get("ABUSECH_AUTH_KEY"),
             llm_api_key=os.environ.get("ASTIC_LLM_API_KEY") or os.environ.get("OPENAI_API_KEY"),
             llm_base_url=os.environ.get("ASTIC_LLM_BASE_URL", "https://api.openai.com/v1"),
             llm_model=os.environ.get("ASTIC_LLM_MODEL", "gpt-4o-mini"),

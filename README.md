@@ -4,14 +4,14 @@
 
 # ASTIC — Cyber Threat Intelligence, Adversary & Hunt Aggregator
 
-ASTIC aggregates **33 curated cybersecurity RSS/Atom/RDF/JSON feeds** across vulnerabilities, adversary campaigns, ransomware leak sites, expiring IOCs, tradecraft, and detection rules:
+ASTIC aggregates **35 curated cybersecurity RSS/Atom/RDF/JSON/text feeds** across vulnerabilities, adversary campaigns, ransomware leak sites, expiring IOCs, tradecraft, and detection rules:
 
 - **CVE & KEV Releases** (CISA KEV Catalog)
 - **Gov & CERT Bulletins** (CISA Advisories, UK NCSC, CERT-EU, JPCERT/CC)
 - **Major Vendor Advisories** (Microsoft MSRC, Cisco PSIRT, Fortinet FortiGuard, Palo Alto Networks)
 - **Active Adversary Campaigns & Leak Sites** (CrowdStrike, Google Threat Intelligence / Mandiant, Unit 42, Cisco Talos, Huntress, Ransomware.live)
 - **Detection Content** (SigmaHQ, Elastic Detection Rules, Nuclei Templates, YARA-Forge, Neo23x0 Signature-Base)
-- **Tradecraft & Short-Lived IOCs** (LOLDrivers, LOLRMM, abuse.ch ThreatFox, URLhaus, MalwareBazaar, The DFIR Report, Red Canary, SANS ISC)
+- **Tradecraft & Short-Lived IOCs** (LOLDrivers, LOLRMM, OpenPhish, Emerging Threats Compromised IPs, The DFIR Report, Red Canary, SANS ISC, plus optional `Auth-Key` feeds for abuse.ch ThreatFox, URLhaus, and MalwareBazaar)
 - **Supply Chain & Security News** (GitHub Security Blog, Socket.dev, BleepingComputer, The Hacker News, Krebs on Security)
 
 ## Key Capabilities
@@ -177,6 +177,7 @@ cd frontend && npm install && npm run dev
 | `ASTIC_POLLING_ENABLED` | Enable in-process background polling in `serve` | `true` |
 | `ASTIC_POLLING_CHECK_INTERVAL_SECONDS` | Scheduler tick interval in seconds | `60` |
 | `ASTIC_NVD_API_KEY` | Optional NVD API v2 key for fallback CVSS lookups | unset |
+| `ASTIC_ABUSECH_AUTH_KEY` | Optional free abuse.ch Community API Auth-Key (`https://auth.abuse.ch/`) — auto-enables ThreatFox, URLhaus & MalwareBazaar | unset |
 | `ASTIC_LLM_API_KEY` | Optional OpenAI-compatible key for Stage-3 cluster synthesis | unset |
 | `ASTIC_MISP_URL` / `ASTIC_MISP_API_KEY` | Optional MISP server URL & key for `--push` | unset |
 | `ASTIC_SMTP_HOST` / `PORT` / `USER` / `PASSWORD` / `FROM` | Optional SMTP settings for digests & alert emails | unset |

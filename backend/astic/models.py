@@ -23,7 +23,10 @@ FeedType = Literal[
     "lolrmm_json",
     "threatfox_json",
     "urlhaus_json",
+    "malwarebazaar_json",
     "malwarebazaar_csv",
+    "text_ip_list",
+    "text_url_list",
 ]
 
 ExploitMaturity = Literal[
