@@ -112,12 +112,11 @@ ASTIC aggregates **33 curated cybersecurity RSS/Atom/RDF/JSON feeds** across vul
 
 Ready-to-use `cron` and `systemd` timer templates are included under `deploy/` (`deploy/astic.cron`, `deploy/astic-poll.service`, `deploy/astic-poll.timer`).
 
-### 5. Private GitHub Actions Automation
+### 5. GitHub Actions Automation & Live Demo (GitHub Pages)
 
-Two workflows run automatically in your private GitHub repository:
-
-- **`.github/workflows/ci.yml` (`ASTIC CI`):** Verifies built-in UI JavaScript syntax, runs the Python unit test suite, and smoke-tests the offline snapshot exporter on every push and PR.
-- **`.github/workflows/update-intelligence.yml` (`Update Intelligence & Digests`):** Runs every 6 hours (`cron: "0 */6 * * *"`) or on manual dispatch, caches `data/astic.db` for 3-day/weekly trend continuity, ingests all 33 live feeds, evaluates watchlist alerts, posts a Top-5 threat summary to the GitHub Actions run summary, and uploads private downloadable artifacts (`astic-digests` and `astic-snapshot`).
+- **Live Demo Site:** https://cryogenixx.github.io/ASTIC/ *(auto-refreshed every 6 hours from live feeds; edits to sources, IOCs, watchlists, and Org Watch Profile are saved locally in your browser sandbox)*
+- **`.github/workflows/ci.yml` (`ASTIC CI`):** Verifies built-in UI JavaScript syntax, runs the Python unit test suite, and smoke-tests the static snapshot exporter on every push and PR.
+- **`.github/workflows/update-intelligence.yml` (`Update Intelligence & Deploy GitHub Pages`):** Runs every 6 hours (`cron: "0 */6 * * *"`) or on manual dispatch, caches `data/astic.db` for 3-day/weekly trend continuity, ingests all 33 live feeds, evaluates watchlist alerts, posts a Top-5 threat summary, uploads `astic-digests` and `astic-snapshot` artifacts, and deploys the updated demo snapshot to GitHub Pages.
 
 ### 6. Authentication, Per-User Sessions, TOTP MFA & Okta OIDC SSO
 
