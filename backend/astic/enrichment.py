@@ -194,6 +194,16 @@ def _parse_cve_org_record(cve_id: str, data: dict[str, Any]) -> dict[str, Any]:
             if url and url not in poc_refs:
                 poc_refs.append(url)
 
+    # Official CNA title (e.g. "Windows HTTP.sys Remote Code Execution Vulnerability")
+    vuln_name = str(cna.get("title") or "").strip() or None
+    if not vuln_name:
+        affected = cna.get("affected") or []
+        if isinstance(affected, list) and affected and isinstance(affected[0], dict):
+            ven = str(affected[0].get("vendor") or "").strip()
+            prod = str(affected[0].get("product") or "").strip()
+            if prod and prod.lower() not in ("n/a", "unknown"):
+                vuln_name = f"{ven} {prod}".strip() if ven and ven.lower() not in prod.lower() and ven.lower() != "n/a" else prod
+
     return {
         "cve_id": cve_id,
         "cvss_score": cvss_score,
@@ -201,6 +211,7 @@ def _parse_cve_org_record(cve_id: str, data: dict[str, Any]) -> dict[str, Any]:
         "cvss_severity": cvss_severity,
         "cvss_vector": cvss_vector,
         "attack_vector": attack_vector,
+        "vuln_name": vuln_name,
         "description": description,
         "cwe_ids": cwe_ids[:5],
         "poc_references": poc_refs[:5],
@@ -270,10 +281,10 @@ def enrich_cves(
     kev_map = kev_catalog if kev_catalog is not None else fetch_cisa_kev_catalog(http)
     epss_map = fetch_epss_batch(unique_cves, http)
 
-    # Fetch CVE.org metadata for CVEs missing CVSS scores (capped per run for speed)
+    # Fetch CVE.org metadata for CVEs missing CVSS scores or official vulnerability titles (capped per run for speed)
     need_cvss = [
         cid for cid in unique_cves
-        if cid not in existing_map or existing_map[cid].cvss_score is None
+        if cid not in existing_map or existing_map[cid].cvss_score is None or not existing_map[cid].vuln_name
     ][:max_live_lookups]
 
     cve_meta_map: dict[str, dict[str, Any]] = {}
@@ -312,6 +323,14 @@ def enrich_cves(
             has_cvss=cvss_score is not None,
         )
 
+        kev_vuln_name = str(kev.get("vulnerabilityName") or "").strip() if kev else ""
+        if kev_vuln_name and kev:
+            kev_vendor = str(kev.get("vendorProject") or "").strip()
+            kev_prod = str(kev.get("product") or "").strip()
+            if kev_prod and kev_prod.lower() not in kev_vuln_name.lower():
+                prefix = f"{kev_vendor} {kev_prod}".strip() if kev_vendor and kev_vendor.lower() not in kev_prod.lower() else kev_prod
+                kev_vuln_name = f"{prefix} — {kev_vuln_name}"
+
         record = CveEnrichment(
             cve_id=cid,
             cvss_score=cvss_score,
@@ -328,6 +347,7 @@ def enrich_cves(
             exploit_maturity=maturity,
             cwe_ids=meta.get("cwe_ids") or (prev.cwe_ids if prev else []),
             attack_vector=meta.get("attack_vector") or (prev.attack_vector if prev else None),
+            vuln_name=kev_vuln_name or meta.get("vuln_name") or (prev.vuln_name if prev else None),
             description=meta.get("description")
             or (kev.get("shortDescription") if kev else None)
             or (prev.description if prev else None),

@@ -117,6 +117,7 @@ class CveEnrichment(BaseModel):
     exploit_maturity: ExploitMaturity = "unknown"
     cwe_ids: list[str] = Field(default_factory=list)
     attack_vector: str | None = None
+    vuln_name: str | None = None
     description: str | None = None
     poc_references: list[str] = Field(default_factory=list)
     updated_at: str | None = None

@@ -130,6 +130,7 @@ CREATE TABLE IF NOT EXISTS cves (
     exploit_maturity TEXT NOT NULL DEFAULT 'unknown',
     cwe_ids_json TEXT NOT NULL DEFAULT '[]',
     attack_vector TEXT,
+    vuln_name TEXT,
     description TEXT,
     poc_references_json TEXT NOT NULL DEFAULT '[]',
     updated_at TEXT
@@ -328,6 +329,9 @@ class Database:
             cols = {r["name"] for r in conn.execute("PRAGMA table_info(alert_rules)").fetchall()}
             if "owner_user_id" not in cols:
                 conn.execute("ALTER TABLE alert_rules ADD COLUMN owner_user_id INTEGER REFERENCES users(id) ON DELETE CASCADE")
+            cve_cols = {r["name"] for r in conn.execute("PRAGMA table_info(cves)").fetchall()}
+            if "vuln_name" not in cve_cols:
+                conn.execute("ALTER TABLE cves ADD COLUMN vuln_name TEXT")
 
             count = conn.execute("SELECT COUNT(*) FROM sources").fetchone()[0]
             seeded = conn.execute(
@@ -739,8 +743,8 @@ class Database:
                 (cve_id, cvss_score, cvss_version, cvss_severity, cvss_vector,
                  epss_score, epss_percentile, in_kev, kev_date_added, kev_due_date,
                  kev_ransomware_use, exploit_maturity, cwe_ids_json, attack_vector,
-                 description, poc_references_json, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 vuln_name, description, poc_references_json, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(cve_id) DO UPDATE SET
                     cvss_score = COALESCE(excluded.cvss_score, cves.cvss_score),
                     cvss_version = COALESCE(excluded.cvss_version, cves.cvss_version),
@@ -755,6 +759,7 @@ class Database:
                     exploit_maturity = excluded.exploit_maturity,
                     cwe_ids_json = CASE WHEN excluded.cwe_ids_json != '[]' THEN excluded.cwe_ids_json ELSE cves.cwe_ids_json END,
                     attack_vector = COALESCE(excluded.attack_vector, cves.attack_vector),
+                    vuln_name = COALESCE(excluded.vuln_name, cves.vuln_name),
                     description = COALESCE(excluded.description, cves.description),
                     poc_references_json = CASE WHEN excluded.poc_references_json != '[]' THEN excluded.poc_references_json ELSE cves.poc_references_json END,
                     updated_at = excluded.updated_at
@@ -774,6 +779,7 @@ class Database:
                     cve.exploit_maturity,
                     json.dumps(cve.cwe_ids),
                     cve.attack_vector,
+                    cve.vuln_name,
                     cve.description,
                     json.dumps(cve.poc_references),
                     cve.updated_at or utc_now_iso(),
@@ -781,6 +787,7 @@ class Database:
             )
 
     def _row_to_cve(self, row: sqlite3.Row) -> CveEnrichment:
+        keys = set(row.keys())
         return CveEnrichment(
             cve_id=row["cve_id"],
             cvss_score=row["cvss_score"],
@@ -796,6 +803,7 @@ class Database:
             exploit_maturity=row["exploit_maturity"],
             cwe_ids=json.loads(row["cwe_ids_json"] or "[]"),
             attack_vector=row["attack_vector"],
+            vuln_name=row["vuln_name"] if "vuln_name" in keys else None,
             description=row["description"],
             poc_references=json.loads(row["poc_references_json"] or "[]"),
             updated_at=row["updated_at"],

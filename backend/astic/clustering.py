@@ -14,6 +14,7 @@ import urllib3
 from .config import settings
 from .database import Database
 from .enrichment import compute_exploit_maturity
+from .extraction import extract_entities, extract_named_vulnerabilities
 from .models import (
     ArticleOut,
     CveEnrichment,
@@ -44,9 +45,20 @@ GENERIC_VECTORS = {"General Threat Intelligence", "Vulnerability Advisory"}
 
 
 class _UnionFind:
-    def __init__(self, n: int) -> None:
+    def __init__(
+        self,
+        n: int,
+        focused_cves: list[set[str]] | None = None,
+        is_roundup: list[bool] | None = None,
+    ) -> None:
         self.parent = list(range(n))
         self.reasons: dict[int, set[str]] = {i: set() for i in range(n)}
+        self.focused_cves: dict[int, set[str]] = {
+            i: set(focused_cves[i]) if focused_cves else set() for i in range(n)
+        }
+        self.is_roundup: dict[int, bool] = {
+            i: bool(is_roundup[i]) if is_roundup else False for i in range(n)
+        }
 
     def find(self, x: int) -> int:
         while self.parent[x] != x:
@@ -54,16 +66,38 @@ class _UnionFind:
             x = self.parent[x]
         return x
 
-    def union(self, a: int, b: int, reason: str) -> None:
+    def can_union(self, a: int, b: int) -> bool:
+        """Guard against transitive over-grouping across unrelated CVEs or multi-CVE roundups."""
+        ra, rb = self.find(a), self.find(b)
+        if ra == rb:
+            return True
+        # Never merge a multi-CVE roundup/digest article with a focused single/dual-CVE cluster
+        if self.is_roundup[ra] != self.is_roundup[rb]:
+            return False
+        ca, cb = self.focused_cves[ra], self.focused_cves[rb]
+        # Never bridge two components that already represent disjoint focused CVEs
+        if ca and cb and ca.isdisjoint(cb):
+            return False
+        # Prevent snowball chaining across >3 distinct focused CVEs in a single non-roundup cluster
+        if not self.is_roundup[ra] and len(ca | cb) > 3:
+            return False
+        return True
+
+    def union(self, a: int, b: int, reason: str) -> bool:
+        if not self.can_union(a, b):
+            return False
         ra, rb = self.find(a), self.find(b)
         if ra == rb:
             self.reasons[ra].add(reason)
-            return
+            return True
         if ra > rb:
             ra, rb = rb, ra
         self.parent[rb] = ra
         self.reasons[ra].update(self.reasons[rb])
         self.reasons[ra].add(reason)
+        self.focused_cves[ra].update(self.focused_cves[rb])
+        self.is_roundup[ra] = self.is_roundup[ra] or self.is_roundup[rb]
+        return True
 
 
 def _parse_iso(ts: str) -> datetime:
@@ -261,47 +295,146 @@ def _maybe_llm_synthesize(
     return None, None
 
 
+def _pick_primary_cve(
+    cves: list[str],
+    cves_map: dict[str, CveEnrichment],
+    articles: list[ArticleOut],
+) -> str | None:
+    if not cves:
+        return None
+    mention_counts: Counter[str] = Counter(c for a in articles for c in a.cves)
+
+    def _rank(cid: str) -> tuple[int, float, float, int, str]:
+        enr = cves_map.get(cid)
+        return (
+            1 if (enr and enr.in_kev) else 0,
+            enr.cvss_score if (enr and enr.cvss_score is not None) else -1.0,
+            enr.epss_score if (enr and enr.epss_score is not None) else -1.0,
+            mention_counts.get(cid, 0),
+            cid,
+        )
+
+    return max(cves, key=_rank)
+
+
+def _resolve_vulnerability_names(
+    articles: list[ArticleOut],
+    primary_cve: str | None,
+    cves_map: dict[str, CveEnrichment],
+) -> tuple[str | None, str | None]:
+    """Return (codename, official_vuln_name) for a cluster if available."""
+    codename_counts: Counter[str] = Counter()
+    canonical_case: dict[str, str] = {}
+    for art in articles:
+        for name in extract_named_vulnerabilities(art.title, art.summary):
+            low = name.lower()
+            codename_counts[low] += 2 if name.lower() in art.title.lower() else 1
+            canonical_case.setdefault(low, name)
+    codename: str | None = None
+    if codename_counts:
+        top_low, _ = codename_counts.most_common(1)[0]
+        codename = canonical_case[top_low]
+
+    official_name: str | None = None
+    if primary_cve and primary_cve in cves_map and cves_map[primary_cve].vuln_name:
+        official_name = cves_map[primary_cve].vuln_name
+    else:
+        for cid, enr in cves_map.items():
+            if enr.vuln_name and any(cid in a.cves for a in articles):
+                official_name = enr.vuln_name
+                break
+    return codename, official_name
+
+
+def _is_generic_release_title(title: str) -> bool:
+    t = title.strip()
+    if len(t) < 12:
+        return True
+    if re.match(r"^(?:dev-)?v?\d+(?:\.\d+)+(?:[-+][\w.]+)?$", t, re.IGNORECASE):
+        return True
+    return False
+
+
 def _synthesize_title_and_summary(
     articles: list[ArticleOut],
     trust_map: dict[int, float],
     primary_vector: str,
     cves: list[str],
+    cves_map: dict[str, CveEnrichment],
     vendors: list[str],
     actors: list[str],
     has_kev: bool,
     max_cvss: float | None,
     max_epss: float | None,
 ) -> tuple[str, str]:
-    # Pick lead article by trust weight, then recency
-    lead = max(
-        articles,
-        key=lambda a: (trust_map.get(a.source_id, 1.0), a.published_at),
-    )
+    primary_cve = _pick_primary_cve(cves, cves_map, articles)
+    codename, official_name = _resolve_vulnerability_names(articles, primary_cve, cves_map)
+
+    # Pick lead article preferring descriptive headlines that mention the codename or primary CVE, then trust & recency
+    def _lead_rank(a: ArticleOut) -> tuple[int, int, int, float, str]:
+        t_low = a.title.lower()
+        has_codename = 1 if (codename and codename.lower() in t_low) else 0
+        has_primary_cve = 1 if (primary_cve and primary_cve.lower() in t_low) else 0
+        not_generic = 0 if _is_generic_release_title(a.title) else 1
+        return (not_generic, has_codename, has_primary_cve, trust_map.get(a.source_id, 1.0), a.published_at)
+
+    lead = max(articles, key=_lead_rank)
 
     llm_title, llm_summary = _maybe_llm_synthesize(articles, primary_vector, cves)
     if llm_title and llm_summary:
+        if codename and codename.lower() not in llm_title.lower():
+            llm_title = f"{codename}: {llm_title}"
         return llm_title[:160], llm_summary[:500]
 
-    # Deterministic analyst synthesis
-    if len(articles) == 1:
-        title = lead.title
-    elif cves and vendors:
-        lead_clean = lead.title
-        if cves[0] in lead_clean:
+    # Deterministic analyst synthesis — ALWAYS preserve vulnerability codename / official name & lead title
+    lead_clean = lead.title.strip()
+    if codename and primary_cve:
+        has_code = codename.lower() in lead_clean.lower()
+        has_cve = primary_cve.lower() in lead_clean.lower()
+        if has_code and has_cve:
             title = lead_clean
+        elif has_code:
+            title = f"{primary_cve} — {lead_clean}"
+        elif has_cve:
+            title = f"{codename}: {lead_clean}"
+        elif official_name:
+            title = f"{codename} ({primary_cve}) — {official_name}"
         else:
-            title = f"{cves[0]} — {vendors[0]} {primary_vector}"
-    elif cves:
-        title = lead.title if cves[0] in lead.title else f"{cves[0]}: {lead.title}"
+            title = f"{codename} ({primary_cve}) — {lead_clean}"
+    elif codename:
+        title = lead_clean if codename.lower() in lead_clean.lower() else f"{codename} — {lead_clean}"
+    elif primary_cve:
+        if primary_cve.lower() in lead_clean.lower() and not _is_generic_release_title(lead_clean):
+            title = lead_clean
+        elif official_name:
+            title = f"{primary_cve} — {official_name}"
+        elif not _is_generic_release_title(lead_clean):
+            title = f"{primary_cve} — {lead_clean}"
+        elif vendors:
+            title = f"{primary_cve} — {vendors[0]} {primary_vector}"
+        else:
+            title = f"{primary_cve} — {primary_vector}"
     elif actors:
-        title = lead.title if actors[0].lower() in lead.title.lower() else f"{actors[0]}: {lead.title}"
+        title = lead_clean if actors[0].lower() in lead_clean.lower() else f"{actors[0]}: {lead_clean}"
     else:
-        title = lead.title
+        title = lead_clean
 
-    # Summary: lead description + corroboration context
+    # Summary: ensure named vulnerability / official name is explicitly visible + lead description + corroboration context
     base_summary = lead.summary.strip()
     if len(base_summary) > 320:
         base_summary = base_summary[:317].rsplit(" ", 1)[0] + "..."
+
+    vuln_label = None
+    if codename and official_name and codename.lower() not in official_name.lower():
+        vuln_label = f"{codename} ({official_name})"
+    elif codename:
+        vuln_label = codename
+    elif official_name:
+        vuln_label = official_name
+
+    if vuln_label and vuln_label.lower() not in base_summary.lower():
+        if not (codename and codename.lower() in base_summary.lower()):
+            base_summary = f"Vulnerability: {vuln_label}. {base_summary}".strip()
 
     notes: list[str] = []
     source_names = sorted({a.source_name for a in articles})
@@ -322,7 +455,7 @@ def _synthesize_title_and_summary(
 
 
 def rebuild_clusters(db: Database, *, window_days: int | None = None) -> int:
-    """Cluster recent articles via hybrid CVE + attack-vector/entity + TF-IDF cosine correlation."""
+    """Cluster recent articles via hybrid CVE + vuln-name + attack-vector/entity + TF-IDF correlation."""
     days = window_days if window_days is not None else settings.cluster_window_days
     since_dt = datetime.now(timezone.utc) - timedelta(days=days)
     since_iso = since_dt.replace(microsecond=0).isoformat().replace("+00:00", "Z")
@@ -341,13 +474,25 @@ def rebuild_clusters(db: Database, *, window_days: int | None = None) -> int:
     cves_map: dict[str, CveEnrichment] = db.get_cves_map(all_cve_ids)
 
     n = len(articles)
-    uf = _UnionFind(n)
+    # Distinguish focused CVE articles (1-2 CVEs) from multi-CVE roundups/Patch Tuesday/release notes (>=3 CVEs)
+    is_roundup = [len(a.cves) >= 3 for a in articles]
+    focused_cves = [set(a.cves) if 1 <= len(a.cves) <= 2 else set() for a in articles]
+    named_vulns = [{v.lower() for v in extract_named_vulnerabilities(a.title, a.summary)} for a in articles]
+    # Re-extract clean vendors from title+summary (strips publisher attribution like "Cisco Talos" on cached articles)
+    clean_vendors = [
+        extract_entities(a.title, a.summary, "", source_category=a.source_category).vendors
+        for a in articles
+    ]
+
+    uf = _UnionFind(n, focused_cves=focused_cves, is_roundup=is_roundup)
     pub_times = [_parse_iso(a.published_at) for a in articles]
     tfidf_vecs = _build_tfidf_vectors(articles)
 
-    # Stage 1A: Deterministic CVE correlation
+    # Stage 1A: Deterministic CVE correlation (focused articles only — prevents multi-CVE roundups from bridging unrelated CVEs)
     cve_index: dict[str, list[int]] = {}
     for idx, art in enumerate(articles):
+        if is_roundup[idx]:
+            continue
         for cid in art.cves:
             cve_index.setdefault(cid, []).append(idx)
     for cid, indices in cve_index.items():
@@ -356,50 +501,63 @@ def rebuild_clusters(db: Database, *, window_days: int | None = None) -> int:
             for other in indices[1:]:
                 uf.union(base, other, "cve_match")
 
-    # Stage 1B & Stage 2: Attack-vector + Entity + TF-IDF Cosine Semantic Correlation
+    # Stage 1B & Stage 2: Named-Vuln + Attack-Vector + Entity + TF-IDF Cosine Semantic Correlation
     sim_threshold = settings.tfidf_similarity_threshold
     for i in range(n):
         vec_i = _specific_vectors(articles[i])
         actors_i = set(articles[i].threat_actors)
-        vendors_i = set(articles[i].vendors)
+        vendors_i = set(clean_vendors[i])
         cves_i = set(articles[i].cves)
+        names_i = named_vulns[i]
 
         for j in range(i + 1, n):
-            # If both articles reference distinct, non-overlapping CVEs, keep them separate
+            if not uf.can_union(i, j):
+                continue
+
             cves_j = set(articles[j].cves)
+            # If both articles reference distinct, non-overlapping CVEs, keep them separate
             if cves_i and cves_j and cves_i.isdisjoint(cves_j):
                 continue
 
-            # If one article is CVE-specific and the other has no CVE, require stronger similarity
-            mixed_cve_specificity = bool(cves_i) != bool(cves_j)
+            names_j = named_vulns[j]
+            # If both articles name distinct vulnerability codenames and share no CVE, keep separate
+            if names_i and names_j and names_i.isdisjoint(names_j) and not (cves_i & cves_j):
+                continue
 
             delta_days = abs((pub_times[i] - pub_times[j]).total_seconds()) / 86400.0
             if delta_days > 8.0:
                 continue
 
+            # Exact named vulnerability codename match (e.g. both cover "NemesIIS")
+            if names_i and names_j and (names_i & names_j):
+                uf.union(i, j, "vuln_name_match")
+                continue
+
+            # If one article is CVE-specific and the other has no CVE, require strong lexical similarity
+            mixed_cve_specificity = bool(cves_i) != bool(cves_j)
             cos = _cosine(tfidf_vecs[i], tfidf_vecs[j])
             vec_j = _specific_vectors(articles[j])
             shared_vectors = vec_i & vec_j
             shared_actors = actors_i & set(articles[j].threat_actors)
-            shared_vendors = vendors_i & set(articles[j].vendors)
+            shared_vendors = vendors_i & set(clean_vendors[j])
 
             # Same threat actor + same attack vector within 7 days
-            if shared_actors and shared_vectors and cos >= (0.26 if mixed_cve_specificity else 0.10):
+            if shared_actors and shared_vectors and cos >= (0.34 if mixed_cve_specificity else 0.14):
                 uf.union(i, j, "actor_vector_match")
                 continue
 
             # Same vendor + same specific attack vector + lexical overlap
-            if shared_vendors and shared_vectors and cos >= (0.28 if mixed_cve_specificity else 0.16):
+            if shared_vendors and shared_vectors and cos >= (0.38 if mixed_cve_specificity else 0.22):
                 uf.union(i, j, "vendor_vector_match")
                 continue
 
             # Same specific attack vector + semantic TF-IDF similarity
-            if shared_vectors and cos >= (0.34 if mixed_cve_specificity else max(0.21, sim_threshold - 0.06)):
+            if shared_vectors and cos >= (0.42 if mixed_cve_specificity else max(0.24, sim_threshold - 0.04)):
                 uf.union(i, j, "vector_semantic_match")
                 continue
 
             # Pure strong semantic similarity within 5 days
-            if delta_days <= 5.0 and cos >= (0.40 if mixed_cve_specificity else max(0.32, sim_threshold + 0.04)):
+            if delta_days <= 5.0 and cos >= (0.46 if mixed_cve_specificity else max(0.34, sim_threshold + 0.06)):
                 uf.union(i, j, "tfidf_semantic_match")
 
     # Materialize groups
@@ -413,11 +571,11 @@ def rebuild_clusters(db: Database, *, window_days: int | None = None) -> int:
         members = [articles[idx] for idx in member_indices]
         members.sort(key=lambda a: a.published_at, reverse=True)
 
-        # Aggregate entities
+        # Aggregate entities (using publisher-stripped clean_vendors)
         cves = sorted({c for m in members for c in m.cves})
         mitre = sorted({t for m in members for t in m.mitre_techniques})
         actors = sorted({ac for m in members for ac in m.threat_actors})
-        vendors = sorted({v for m in members for v in m.vendors})
+        vendors = sorted({v for idx in member_indices for v in clean_vendors[idx]})
         categories = sorted({m.source_category for m in members})
 
         vec_counts: Counter[str] = Counter()
@@ -484,6 +642,7 @@ def rebuild_clusters(db: Database, *, window_days: int | None = None) -> int:
             trust_map=trust_map,
             primary_vector=primary_vector,
             cves=cves,
+            cves_map=cves_map,
             vendors=vendors,
             actors=actors,
             has_kev=has_kev,

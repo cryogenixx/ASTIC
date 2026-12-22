@@ -151,8 +151,11 @@ ATTACK_VECTOR_RULES: list[tuple[str, tuple[str, ...]]] = [
 ]
 
 VENDOR_KEYWORDS: dict[str, tuple[str, ...]] = {
-    "Microsoft": ("microsoft", "windows", "exchange server", "sharepoint", "active directory", "entra", "azure", "office 365", "msrc", "patch tuesday"),
-    "Cisco": ("cisco", "ios xe", "cisco asa", "ftd", "webex", "talos"),
+    "Microsoft": (
+        "microsoft", "windows", "exchange server", "sharepoint", "active directory",
+        "entra", "azure", "office 365", "msrc", "patch tuesday", "asp.net", "http.sys", " iis", "iis ",
+    ),
+    "Cisco": ("cisco", "ios xe", "cisco asa", "cisco ftd", "webex"),
     "Fortinet": ("fortinet", "fortios", "fortigate", "fortimanager", "fortianalyzer", "fortiweb"),
     "Palo Alto Networks": ("palo alto", "pan-os", "globalprotect", "expedition", "cortex"),
     "Ivanti": ("ivanti", "connect secure", "policy secure", "epmm", "avalanche"),
@@ -176,6 +179,68 @@ VENDOR_KEYWORDS: dict[str, tuple[str, ...]] = {
     "Cloudflare": ("cloudflare",),
     "Okta": ("okta",),
     "Progress": ("progress", "moveit", "whatsup gold"),
+}
+
+# Research publisher attribution phrases stripped before matching affected product vendors
+PUBLISHER_ATTRIBUTION_RE = re.compile(
+    r"\b("
+    r"cisco\s+talos(?:\s+intelligence(?:\s+group)?)?|"
+    r"talos\s+intelligence|"
+    r"palo\s+alto\s+networks(?:'s)?\s+unit\s*42|"
+    r"unit\s*42|"
+    r"google\s+threat\s+intelligence(?:\s+group)?|"
+    r"google\s+cloud\s+blog|"
+    r"microsoft\s+threat\s+intelligence|"
+    r"github\s+security\s+(?:lab|blog)|"
+    r"check\s+point\s+research|"
+    r"fortiguard\s+labs"
+    r")\b",
+    re.IGNORECASE,
+)
+
+# Explicit naming patterns for branded/named vulnerabilities (e.g. "dubbed NemesIIS", "NemesIIS flaw")
+EXPLICIT_VULN_NAME_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(
+        r"\b(?:dubbed|named|codenamed|nicknamed|called|tracked\s+as|known\s+as)\s+"
+        r"[\"'“‘]?([A-Z][A-Za-z0-9_-]{3,28})[\"'”’]?"
+    ),
+    re.compile(
+        r"^[\"'“‘]?([A-Z][A-Za-z0-9_-]{3,26})[\"'”’]?\s*(?::|—|–|-|\()\s*"
+        r"(?:CVE-\d{4}-\d{4,7}|critical|high|zero-day|0-day|remote|pre-auth|unauthenticated|microsoft|windows|iis|asp\.net|linux|cisco|fortinet|ivanti|apache|flaw|bug|vulnerability|rce|exploit)",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b([A-Z][A-Za-z0-9]*[a-z][A-Z][A-Za-z0-9]*)\b"
+    ),
+)
+
+# Common product, vendor, publisher, and tech CamelCase words that are NOT vulnerability codenames
+NON_VULN_CAMELCASE: set[str] = {
+    "github", "gitlab", "javascript", "typescript", "powershell", "postgresql", "mysql", "mongodb",
+    "wordpress", "sharepoint", "onedrive", "outlook", "exchange", "activedirectory", "windowsserver",
+    "fortios", "fortigate", "fortimanager", "fortianalyzer", "fortiweb", "fortiguard", "netscaler",
+    "openssh", "openssl", "openvpn", "weblogic", "websphere", "vmware", "vcenter", "virtualbox",
+    "macos", "ipados", "iphone", "ipad", "xcode", "webkit", "cloudflare", "crowdstrike", "logscale",
+    "splashtop", "anydesk", "screenconnect", "connectwise", "simplehelp", "teamviewer", "rustdesk",
+    "meshagent", "superops", "netbird", "bleepingcomputer", "thehackernews", "cybersecurity",
+    "malwarebazaar", "threatfox", "urlhaus", "loldrivers", "lolrmm", "lolbins", "lolbas", "sigmahq",
+    "projectdiscovery", "nuclei", "ransomhub", "lockbit", "blackbasta", "blackcat", "alphv",
+    "playransomware", "qakbot", "lumma", "redline", "infostealer", "keylogger", "ransomware",
+    "backdoor", "webshell", "rootkit", "botnet", "trojan", "phishing", "spearphishing", "vishing",
+    "clickfix", "servicenow", "salesforce", "snowflake", "okta", "entraid", "azuread", "bitlocker",
+    "defender", "sentinelone", "paloalto", "sonicwall", "checkpoint", "juniper", "atlassian",
+    "bitbucket", "confluence", "moveit", "whatsup", "whatsupgold", "devsecops", "appsec", "infosec",
+    "youtube", "linkedin", "whatsapp", "telegram", "discord", "chromeos", "graphapi", "oauth",
+    "openid", "pkcs", "jwt", "http", "https", "html", "xml", "json", "yaml", "sqlite", "fastcgi",
+    "aspnet", "dotnet", "winrm", "wmic", "ntlm", "kerberos", "ldap", "ldaps", "smb", "rdp", "ssh",
+    "cve", "cisa", "ncsc", "jpcert", "msrc", "psirt", "nsg", "adfs", "iis", "api", "sdk", "cli",
+    "security", "advisory", "bulletin", "update", "patch", "release", "alert", "critical", "urgent",
+    "active", "campaign", "threat", "actor", "group", "report", "analysis", "tracking", "detected",
+    "observed", "remote", "local", "privilege", "escalation", "bypass", "execution", "injection",
+    "vulnerability", "vulnerabilities", "exploit", "exploitation", "zero", "day", "microsoft",
+    "cisco", "talos", "mandiant", "huntress", "google", "apple", "oracle", "apache", "ivanti",
+    "citrix", "fortinet", "adobe", "nvidia", "intel", "qualcomm", "samsung", "huawei", "sophos",
+    "barracuda", "mikrotik", "ubiquiti", "synology", "qnap", "zimbra", "vmware", "broadcom",
 }
 
 THREAT_ACTOR_KEYWORDS: dict[str, tuple[str, ...]] = {
@@ -251,6 +316,47 @@ def clean_html(text: str | None) -> str:
     return WHITESPACE_PATTERN.sub(" ", unescaped).strip()
 
 
+def extract_named_vulnerabilities(title: str, summary: str = "") -> list[str]:
+    """Extract branded/named vulnerability codenames (e.g. NemesIIS, RegreSSHion, ProxyNotShell)."""
+    found: list[str] = []
+    seen_lower: set[str] = set()
+
+    def _maybe_add(candidate: str) -> None:
+        cleaned = candidate.strip(" \"'“”‘’()[]{}:;,.")
+        low = cleaned.lower()
+        if len(cleaned) < 4 or len(cleaned) > 28:
+            return
+        if low in NON_VULN_CAMELCASE or low in seen_lower:
+            return
+        if low.startswith("cve-") or low.startswith("cwe-") or low.startswith("http"):
+            return
+        if cleaned.isdigit() or re.match(r"^v?\d+(?:\.\d+)+$", low):
+            return
+        # Exclude known threat actors so actor names aren't mislabeled as vuln codenames
+        if any(low == a.lower() or low in kws for a, kws in THREAT_ACTOR_KEYWORDS.items()):
+            return
+        seen_lower.add(low)
+        found.append(cleaned)
+
+    text_sources = [title.strip(), summary.strip()]
+    # Pass 1: Explicit naming phrases in title or summary
+    for src in text_sources:
+        if not src:
+            continue
+        for pat in EXPLICIT_VULN_NAME_PATTERNS[:2]:
+            for m in pat.finditer(src):
+                _maybe_add(m.group(1))
+
+    # Pass 2: Distinctive mixed-case / CamelCase codename in the title (e.g. NemesIIS, RegreSSHion, Log4Shell)
+    if title.strip():
+        for m in EXPLICIT_VULN_NAME_PATTERNS[2].finditer(title):
+            _maybe_add(m.group(1))
+        for m in re.finditer(r"\b([A-Z][a-z]+[0-9][A-Z][A-Za-z]+)\b", title):
+            _maybe_add(m.group(1))
+
+    return found[:3]
+
+
 def extract_entities(
     title: str,
     summary: str = "",
@@ -266,10 +372,11 @@ def extract_entities(
     # MITRE ATT&CK techniques
     mitre = sorted({m.upper() for m in MITRE_PATTERN.findall(combined)})
 
-    # Attack vectors
+    # Attack vectors (use title + summary so feed host URLs don't skew vectors)
+    text_only = f" {title} {summary} ".lower()
     vectors: list[str] = []
     for label, keywords in ATTACK_VECTOR_RULES:
-        if any(kw in lower for kw in keywords):
+        if any(kw in text_only for kw in keywords):
             vectors.append(label)
 
     # Category-informed fallback when no fine-grained attack vector phrase matched
@@ -286,16 +393,17 @@ def extract_entities(
         }
         vectors.append(fallback_map.get(source_category, "General Threat Intelligence"))
 
-    # Vendors
+    # Vendors — match title + summary ONLY (never URL) and strip publisher attribution
+    vendor_text = f" {PUBLISHER_ATTRIBUTION_RE.sub(' ', f'{title} {summary}').lower()} "
     vendors: list[str] = []
     for vendor, keywords in VENDOR_KEYWORDS.items():
-        if any(kw in lower for kw in keywords):
+        if any(kw in vendor_text for kw in keywords):
             vendors.append(vendor)
 
     # Threat actors / malware families
     actors: list[str] = []
     for actor, keywords in THREAT_ACTOR_KEYWORDS.items():
-        if any(kw in lower for kw in keywords):
+        if any(kw in text_only for kw in keywords):
             actors.append(actor)
 
     # Exploit maturity signals (guarded against common negations like "no public exploitation")
@@ -305,10 +413,10 @@ def extract_entities(
         for phrase in phrases:
             start = 0
             while True:
-                idx = lower.find(phrase, start)
+                idx = text_only.find(phrase, start)
                 if idx == -1:
                     break
-                prefix = lower[max(0, idx - 18) : idx]
+                prefix = text_only[max(0, idx - 18) : idx]
                 if not any(prefix.endswith(neg) for neg in negation_prefixes):
                     return True
                 start = idx + len(phrase)
@@ -319,7 +427,7 @@ def extract_entities(
         signals.append("active_exploitation")
     if _has_positive_phrase(POC_EXPLOIT_PHRASES):
         signals.append("poc_available")
-    if "ransomware" in lower:
+    if "ransomware" in text_only:
         signals.append("ransomware_linked")
 
     return ExtractedEntities(

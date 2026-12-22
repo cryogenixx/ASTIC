@@ -958,6 +958,7 @@ async function openClusterDrawer(clusterId) {
                     <td class="mono-meta" style="color:var(--text-primary)">${epss}</td>
                     <td>${kev}</td>
                     <td>
+                      ${d.vuln_name ? `<div style="font-weight:600;color:var(--text-primary);margin-bottom:3px">${escapeHtml(d.vuln_name)}</div>` : ""}
                       <div>${escapeHtml(d.description || "")}</div>
                       ${d.cvss_vector ? `<div class="mono-meta" style="margin-top:4px">${escapeHtml(d.cvss_vector)}</div>` : ""}
                       ${pocLinks}

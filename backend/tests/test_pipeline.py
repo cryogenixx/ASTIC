@@ -571,6 +571,141 @@ class ASTICPipelineTests(unittest.TestCase):
             if prev_key is not None:
                 os.environ["ASTIC_ABUSECH_AUTH_KEY"] = prev_key
 
+    def test_clustering_prevents_cve_overgrouping_and_preserves_vuln_names(self) -> None:
+        from astic.clustering import rebuild_clusters
+        from astic.extraction import extract_entities, extract_named_vulnerabilities
+        from astic.models import CveEnrichment, SourceCreate
+
+        # 1. Cisco Talos article about Microsoft IIS (NemesIIS) must NOT tag Cisco as vendor
+        ent = extract_entities(
+            "Cisco Talos analyzes NemesIIS pre-auth RCE in Microsoft IIS (CVE-2026-105519)",
+            "Researchers at Cisco Talos Intelligence Group analyzed active exploitation of NemesIIS affecting Microsoft IIS servers.",
+            url="https://blog.talosintelligence.com/nemesiis-iis-rce/",
+            source_category="adversary_campaign",
+        )
+        self.assertIn("Microsoft", ent.vendors)
+        self.assertNotIn("Cisco", ent.vendors)
+        self.assertIn("NemesIIS", extract_named_vulnerabilities(
+            "Cisco Talos analyzes NemesIIS pre-auth RCE in Microsoft IIS",
+            "Dubbed NemesIIS, the bug impacts Microsoft IIS.",
+        ))
+
+        # 2. Seed separate articles for NemesIIS, ASP.NET, Windows HTTP.sys + a multi-CVE roundup + a zero-CVE bridge
+        src_talos = self.db.create_source(SourceCreate(name="Talos Test", url="https://talos.test/rss", category="adversary_campaign"))
+        src_news = self.db.create_source(SourceCreate(name="News Test", url="https://news.test/rss", category="news"))
+        now = "2026-12-21T12:00:00Z"
+
+        def _add(src_id: int, ext: str, title: str, summary: str, url: str, cat: str = "news") -> None:
+            e = extract_entities(title, summary, url, source_category=cat)
+            self.db.upsert_article(
+                {
+                    "source_id": src_id,
+                    "external_id": ext,
+                    "title": title,
+                    "url": url,
+                    "summary": summary,
+                    "published_at": now,
+                    "cves": e.cves,
+                    "mitre_techniques": e.mitre_techniques,
+                    "attack_vectors": e.attack_vectors,
+                    "threat_actors": e.threat_actors,
+                    "vendors": e.vendors,
+                    "exploit_signals": e.exploit_signals,
+                }
+            )
+
+        # Focused NemesIIS pair (one mentions CVE, one mentions codename NemesIIS)
+        _add(
+            src_talos.id,
+            "a1",
+            "NemesIIS: Critical Pre-Auth Remote Code Execution in Microsoft IIS",
+            "Cisco Talos observed active exploitation of CVE-2026-105519 in IIS.",
+            "https://blog.talosintelligence.com/nemesiis/",
+            "adversary_campaign",
+        )
+        _add(
+            src_news.id,
+            "a2",
+            "Microsoft patches actively exploited CVE-2026-105519 (NemesIIS) zero-day",
+            "Threat actors are exploiting NemesIIS against exposed Windows IIS web servers.",
+            "https://news.test/nemesiis",
+        )
+        # Separate ASP.NET vulnerability
+        _add(
+            src_news.id,
+            "a3",
+            "ASP.NET Core Authentication Bypass Flaw CVE-2026-142748 Patched",
+            "Microsoft fixed CVE-2026-142748 affecting ASP.NET Core web applications.",
+            "https://news.test/aspnet",
+        )
+        # Separate Windows HTTP.sys vulnerability (with official KEV/CNA vuln_name, title missing product details)
+        _add(
+            src_news.id,
+            "a4",
+            "Microsoft Security Advisory CVE-2026-145705",
+            "Urgent kernel patch issued for CVE-2026-145705.",
+            "https://news.test/httpsys",
+        )
+        # Multi-CVE Patch Tuesday roundup mentioning all 3 CVEs — MUST NOT glue the 3 separate clusters together!
+        _add(
+            src_talos.id,
+            "a5",
+            "December Microsoft Patch Tuesday Roundup",
+            "Cisco Talos covers CVE-2026-105519, CVE-2026-142748, and CVE-2026-145705 in this month's Microsoft rollup.",
+            "https://blog.talosintelligence.com/patch-tuesday/",
+            "adversary_campaign",
+        )
+        # Zero-CVE generic Microsoft article — MUST NOT transitively bridge disjoint CVE clusters
+        _add(
+            src_news.id,
+            "a6",
+            "Microsoft IIS and Windows Server Hardening Guidance",
+            "Defenders should patch exposed Microsoft IIS and Windows HTTP services immediately.",
+            "https://news.test/hardening",
+        )
+
+        self.db.upsert_cve(
+            CveEnrichment(
+                cve_id="CVE-2026-105519",
+                cvss_score=9.8,
+                epss_score=0.92,
+                in_kev=True,
+                exploit_maturity="weaponized_kev",
+                vuln_name="Microsoft IIS Remote Code Execution Vulnerability",
+            )
+        )
+        self.db.upsert_cve(
+            CveEnrichment(
+                cve_id="CVE-2026-145705",
+                cvss_score=9.1,
+                epss_score=0.45,
+                in_kev=False,
+                exploit_maturity="poc_available",
+                vuln_name="Windows HTTP.sys Remote Code Execution Vulnerability",
+            )
+        )
+
+        rebuild_clusters(self.db)
+        clusters = self.db.list_clusters(limit=30)
+
+        # Verify each focused CVE stayed in its own separate cluster (not merged with the other two)
+        nemesiis_cluster = next(c for c in clusters if c.cves == ["CVE-2026-105519"])
+        aspnet_cluster = next(c for c in clusters if c.cves == ["CVE-2026-142748"])
+        httpsys_cluster = next(c for c in clusters if c.cves == ["CVE-2026-145705"])
+
+        self.assertEqual(nemesiis_cluster.article_count, 2)
+        self.assertIn("NemesIIS", nemesiis_cluster.title)
+        self.assertIn("CVE-2026-105519", nemesiis_cluster.title)
+        self.assertIn("NemesIIS", nemesiis_cluster.summary)
+        self.assertNotIn("Cisco", nemesiis_cluster.vendors)
+        self.assertIn("Microsoft", nemesiis_cluster.vendors)
+
+        self.assertEqual(aspnet_cluster.article_count, 1)
+        self.assertIn("ASP.NET", aspnet_cluster.title)
+
+        self.assertEqual(httpsys_cluster.article_count, 1)
+        self.assertIn("Windows HTTP.sys", httpsys_cluster.summary)
+
 
 if __name__ == "__main__":
     unittest.main()
