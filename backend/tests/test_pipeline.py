@@ -925,6 +925,157 @@ class ASTICPipelineTests(unittest.TestCase):
         self.assertNotIn("Broadcom VMware vCenter Server Broadcom VMware", vcenter.title)
         self.assertNotIn("Broadcom VMware vCenter Server Broadcom VMware", vcenter.summary)
 
+    def test_stale_cve_cutoff_prevents_old_vulns_grouping_with_new_data(self) -> None:
+        from astic.clustering import rebuild_clusters
+        from astic.extraction import extract_entities, filter_stale_cves
+        from astic.models import CveEnrichment, SourceCreate
+
+        # 1. Direct helper checks: new 2026 Zyxel vuln citing 2022-2024 history drops stale CVEs
+        filtered = filter_stale_cves(
+            ["CVE-2022-0342", "CVE-2023-28771", "CVE-2024-40891", "CVE-2026-86934"],
+            title="Zyxel Multiple Firewalls Critical Authentication Bypass (CVE-2026-86934)",
+            reference_year=2026,
+            max_year_gap=1,
+            max_age_years=2,
+        )
+        self.assertEqual(filtered, ["CVE-2026-86934"])
+
+        # Multi-CVE roundup with no CVE in title spanning 2022..2026 keeps only recent era (newest-first)
+        roundup_filtered = filter_stale_cves(
+            ["CVE-2022-0342", "CVE-2023-28771", "CVE-2024-40891", "CVE-2025-1732", "CVE-2026-86934"],
+            title="Zyxel Firewall Vulnerability Roundup",
+            reference_year=2026,
+            max_year_gap=1,
+            max_age_years=2,
+        )
+        self.assertEqual(roundup_filtered, ["CVE-2026-86934", "CVE-2025-1732"])
+
+        # Standalone single-CVE alert solely about an older KEV keeps its own CVE intact
+        self.assertEqual(
+            filter_stale_cves(["CVE-2022-0342"], title="CISA KEV: CVE-2022-0342 — Zyxel Multiple Firewalls", reference_year=2026),
+            ["CVE-2022-0342"],
+        )
+
+        # 2. End-to-end clustering test (including legacy cached DB row containing un-filtered old CVEs)
+        src_kev = self.db.create_source(
+            SourceCreate(name="CISA KEV", url="https://cisa.test/kev", feed_type="cisa_kev_json", category="cve_kev", trust_weight=1.5)
+        )
+        src_news = self.db.create_source(
+            SourceCreate(name="BleepingComputer", url="https://bc.test/rss", category="news", trust_weight=1.1)
+        )
+
+        # Standalone newly-added CISA KEV alert for 4-year-old CVE-2022-0342
+        e_old = extract_entities(
+            "CISA KEV: CVE-2022-0342 — Zyxel Multiple Firewalls Improper Authentication Vulnerability",
+            "Zyxel USG/ZyWALL, USG FLEX, ATP, VPN, and NSG series firewalls contain an improper authentication vulnerability.",
+            "https://cisa.gov/kev/CVE-2022-0342",
+            source_category="cve_kev",
+            reference_year=2026,
+        )
+        self.db.upsert_article(
+            {
+                "source_id": src_kev.id,
+                "external_id": "kev-zyxel-2022",
+                "title": "CISA KEV: CVE-2022-0342 — Zyxel Multiple Firewalls Improper Authentication Vulnerability",
+                "url": "https://cisa.gov/kev/CVE-2022-0342",
+                "summary": "Zyxel USG/ZyWALL, USG FLEX, ATP, VPN, and NSG series firewalls contain an improper authentication vulnerability.",
+                "published_at": "2026-12-15T12:00:00Z",
+                "cves": e_old.cves,
+                "mitre_techniques": e_old.mitre_techniques,
+                "attack_vectors": e_old.attack_vectors,
+                "threat_actors": e_old.threat_actors,
+                "vendors": e_old.vendors,
+                "exploit_signals": e_old.exploit_signals,
+            }
+        )
+
+        # New 2026 Zyxel firewall advisory
+        e_new = extract_entities(
+            "Zyxel patches critical authentication bypass CVE-2026-86934 in multiple firewalls",
+            "Zyxel released firmware updates for CVE-2026-86934. Earlier attacks targeted CVE-2022-0342, CVE-2023-28771, and CVE-2024-40891.",
+            "https://bc.test/zyxel-2026",
+            source_category="news",
+            reference_year=2026,
+        )
+        self.assertEqual(e_new.cves, ["CVE-2026-86934"])
+        self.db.upsert_article(
+            {
+                "source_id": src_news.id,
+                "external_id": "news-zyxel-2026",
+                "title": "Zyxel patches critical authentication bypass CVE-2026-86934 in multiple firewalls",
+                "url": "https://bc.test/zyxel-2026",
+                "summary": "Zyxel released firmware updates for CVE-2026-86934. Earlier attacks targeted CVE-2022-0342, CVE-2023-28771, and CVE-2024-40891.",
+                "published_at": "2026-12-16T12:00:00Z",
+                # Simulate a legacy cached DB article that still had all 4 CVEs stored before this fix!
+                "cves": ["CVE-2022-0342", "CVE-2023-28771", "CVE-2024-40891", "CVE-2026-86934"],
+                "mitre_techniques": e_new.mitre_techniques,
+                "attack_vectors": e_new.attack_vectors,
+                "threat_actors": e_new.threat_actors,
+                "vendors": e_new.vendors,
+                "exploit_signals": e_new.exploit_signals,
+            }
+        )
+
+        # Fresh 0-CVE Zyxel article with high lexical overlap to the 2022 KEV — must NOT merge into 2022 CVE!
+        e_zero = extract_entities(
+            "Zyxel Multiple Firewalls Improper Authentication Vulnerability Under Attack",
+            "Zyxel USG/ZyWALL, USG FLEX, ATP, VPN, and NSG series firewalls improper authentication exploitation detected.",
+            "https://bc.test/zyxel-zero-cve",
+            source_category="news",
+            reference_year=2026,
+        )
+        self.db.upsert_article(
+            {
+                "source_id": src_news.id,
+                "external_id": "news-zyxel-zero-cve",
+                "title": "Zyxel Multiple Firewalls Improper Authentication Vulnerability Under Attack",
+                "url": "https://bc.test/zyxel-zero-cve",
+                "summary": "Zyxel USG/ZyWALL, USG FLEX, ATP, VPN, and NSG series firewalls improper authentication exploitation detected.",
+                "published_at": "2026-12-16T13:00:00Z",
+                "cves": [],
+                "mitre_techniques": e_zero.mitre_techniques,
+                "attack_vectors": e_zero.attack_vectors,
+                "threat_actors": e_zero.threat_actors,
+                "vendors": e_zero.vendors,
+                "exploit_signals": e_zero.exploit_signals,
+            }
+        )
+
+        self.db.upsert_cve(
+            CveEnrichment(
+                cve_id="CVE-2022-0342",
+                cvss_score=9.8,
+                epss_score=0.99,
+                in_kev=True,
+                exploit_maturity="weaponized_kev",
+                vuln_name="Zyxel Multiple Firewalls Improper Authentication Vulnerability",
+            )
+        )
+        self.db.upsert_cve(
+            CveEnrichment(
+                cve_id="CVE-2026-86934",
+                cvss_score=8.8,
+                epss_score=0.25,
+                in_kev=False,
+                exploit_maturity="poc_available",
+                vuln_name="Zyxel Firewall Authentication Bypass Vulnerability",
+            )
+        )
+
+        rebuild_clusters(self.db)
+        clusters = self.db.list_clusters(limit=20)
+
+        # 2026 cluster has ONLY CVE-2026-86934 (no stale 2022-2024 CVEs, does not inherit 2022 KEV status!)
+        zyxel_2026 = next(c for c in clusters if "CVE-2026-86934" in c.cves)
+        self.assertEqual(zyxel_2026.cves, ["CVE-2026-86934"])
+        self.assertFalse(zyxel_2026.has_kev)
+        self.assertEqual(zyxel_2026.max_cvss, 8.8)
+
+        # 2022 KEV cluster stays strictly isolated (does NOT absorb the fresh 0-CVE article or 2026 CVE)
+        zyxel_2022 = next(c for c in clusters if "CVE-2022-0342" in c.cves)
+        self.assertEqual(zyxel_2022.cves, ["CVE-2022-0342"])
+        self.assertEqual(zyxel_2022.article_count, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

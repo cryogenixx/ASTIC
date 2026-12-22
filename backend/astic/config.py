@@ -28,6 +28,8 @@ class Settings:
     # Clustering tuning
     tfidf_similarity_threshold: float = 0.28
     cluster_window_days: int = 14
+    cve_cluster_year_gap: int = 1
+    cve_max_age_years: int = 2
 
     # Optional SMTP settings for sending HTML/Markdown email digests
     smtp_host: str | None = None
@@ -83,6 +85,8 @@ class Settings:
             llm_model=os.environ.get("ASTIC_LLM_MODEL", "gpt-4o-mini"),
             tfidf_similarity_threshold=float(os.environ.get("ASTIC_SIMILARITY_THRESHOLD", "0.28")),
             cluster_window_days=int(os.environ.get("ASTIC_CLUSTER_WINDOW_DAYS", "14")),
+            cve_cluster_year_gap=max(0, int(os.environ.get("ASTIC_CVE_CLUSTER_YEAR_GAP", "1"))),
+            cve_max_age_years=max(0, int(os.environ.get("ASTIC_CVE_MAX_AGE_YEARS", "2"))),
             smtp_host=os.environ.get("ASTIC_SMTP_HOST"),
             smtp_port=int(os.environ.get("ASTIC_SMTP_PORT", "587")),
             smtp_user=os.environ.get("ASTIC_SMTP_USER"),

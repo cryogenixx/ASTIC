@@ -360,17 +360,105 @@ def extract_named_vulnerabilities(title: str, summary: str = "") -> list[str]:
     return found[:3]
 
 
+def cve_year(cve_id: str) -> int | None:
+    """Return the 4-digit integer year from a CVE identifier (e.g. CVE-2022-0342 -> 2022)."""
+    m = re.match(r"^CVE-(\d{4})-\d{4,7}$", cve_id.strip(), re.IGNORECASE)
+    return int(m.group(1)) if m else None
+
+
+def sort_cves_newest_first(cves: list[str] | set[str]) -> list[str]:
+    """Deduplicate and sort CVEs newest-year-first so current CVEs appear ahead of older ones."""
+    unique = {c.upper() for c in cves if c}
+
+    def _key(cid: str) -> tuple[int, int, str]:
+        m = re.match(r"^CVE-(\d{4})-(\d+)$", cid)
+        if m:
+            return (-int(m.group(1)), -int(m.group(2)), cid)
+        return (0, 0, cid)
+
+    return sorted(unique, key=_key)
+
+
+def filter_stale_cves(
+    cves: list[str] | set[str],
+    *,
+    title: str = "",
+    url: str = "",
+    reference_year: int | None = None,
+    max_year_gap: int = 1,
+    max_age_years: int = 2,
+) -> list[str]:
+    """Filter out stale/historical background CVEs when an article focuses on newer vulnerabilities.
+
+    Preserves standalone alerts whose sole subject is an older newly-exploited CVE (e.g. a single
+    CISA KEV addition for CVE-2022-0342), while stripping older historical CVEs whenever a newer
+    CVE is present in the title/URL or the article spans multiple CVE eras.
+    """
+    ordered = sort_cves_newest_first(cves)
+    if len(ordered) <= 1:
+        return ordered
+
+    years_by_cve = {cid: cve_year(cid) for cid in ordered}
+    valid_years = [y for y in years_by_cve.values() if y is not None]
+    if not valid_years:
+        return ordered
+
+    from datetime import datetime, timezone
+
+    ref_yr = reference_year if reference_year is not None else datetime.now(timezone.utc).year
+
+    # 1. If the headline or URL explicitly names CVE(s), anchor on the newest headline CVE year
+    #    so older background CVEs cited in the body/summary are not pulled into the cluster.
+    headline_cves = {m.upper() for m in CVE_PATTERN.findall(f"{title} {url}")}
+    headline_years = [y for cid in headline_cves if (y := cve_year(cid)) is not None]
+    if headline_years:
+        anchor_year = max(headline_years)
+        min_allowed = anchor_year - max(0, max_year_gap)
+        filtered = [
+            cid for cid in ordered
+            if (years_by_cve[cid] is None or years_by_cve[cid] >= min_allowed or cid in headline_cves)
+        ]
+        # If headline itself has only recent CVEs, also drop any headline CVE older than anchor - gap
+        # unless headline explicitly lists multiple eras (unlikely); always ensure >=1 CVE remains.
+        if filtered:
+            return filtered
+
+    # 2. Multi-CVE articles spanning multiple eras (e.g. 2022..2026) that include recent CVEs:
+    #    drop stale CVEs outside the recency & year-gap cutoff so old vulns don't pollute new clusters.
+    newest_year = max(valid_years)
+    oldest_year = min(valid_years)
+    if (newest_year - oldest_year) > max(0, max_year_gap) and newest_year >= (ref_yr - max(0, max_age_years)):
+        min_allowed = max(newest_year - max(0, max_year_gap), ref_yr - max(0, max_age_years))
+        filtered = [cid for cid in ordered if (years_by_cve[cid] is None or years_by_cve[cid] >= min_allowed)]
+        if filtered:
+            return filtered
+
+    return ordered
+
+
 def extract_entities(
     title: str,
     summary: str = "",
     url: str = "",
     source_category: str = "news",
+    *,
+    reference_year: int | None = None,
+    max_cve_year_gap: int = 1,
+    max_cve_age_years: int = 2,
 ) -> ExtractedEntities:
     combined = f"{title} {summary} {url}"
     lower = f" {combined.lower()} "
 
-    # CVEs
-    cves = sorted({m.upper() for m in CVE_PATTERN.findall(combined)})
+    # CVEs — drop stale historical background CVEs when newer CVEs are present, newest-first
+    raw_cves = {m.upper() for m in CVE_PATTERN.findall(combined)}
+    cves = filter_stale_cves(
+        raw_cves,
+        title=title,
+        url=url,
+        reference_year=reference_year,
+        max_year_gap=max_cve_year_gap,
+        max_age_years=max_cve_age_years,
+    )
 
     # MITRE ATT&CK techniques
     mitre = sorted({m.upper() for m in MITRE_PATTERN.findall(combined)})

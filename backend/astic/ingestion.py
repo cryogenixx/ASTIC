@@ -459,11 +459,15 @@ def ingest_sources(
             succeeded += 1
             src_new = 0
             for entry in entries:
+                pub_year = int(entry["published_at"][:4]) if entry.get("published_at", "")[:4].isdigit() else None
                 entities = extract_entities(
                     entry["title"],
                     entry["summary"],
                     entry["url"],
                     source_category=src.category,
+                    reference_year=pub_year,
+                    max_cve_year_gap=settings.cve_cluster_year_gap,
+                    max_cve_age_years=settings.cve_max_age_years,
                 )
                 for cid in entities.cves:
                     discovered_cves.add(cid)

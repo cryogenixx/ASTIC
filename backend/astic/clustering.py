@@ -14,7 +14,13 @@ import urllib3
 from .config import settings
 from .database import Database
 from .enrichment import compute_exploit_maturity
-from .extraction import extract_entities, extract_named_vulnerabilities
+from .extraction import (
+    cve_year,
+    extract_entities,
+    extract_named_vulnerabilities,
+    filter_stale_cves,
+    sort_cves_newest_first,
+)
 from .models import (
     ArticleOut,
     CveEnrichment,
@@ -55,6 +61,9 @@ class _UnionFind:
         n: int,
         focused_cves: list[set[str]] | None = None,
         is_multi_cve: list[bool] | None = None,
+        cve_years: list[set[int]] | None = None,
+        max_cve_year_gap: int = 1,
+        stale_cve_cutoff_year: int | None = None,
     ) -> None:
         self.parent = list(range(n))
         self.size: dict[int, int] = {i: 1 for i in range(n)}
@@ -65,6 +74,11 @@ class _UnionFind:
         self.is_multi_cve: dict[int, bool] = {
             i: bool(is_multi_cve[i]) if is_multi_cve else False for i in range(n)
         }
+        self.cve_years: dict[int, set[int]] = {
+            i: set(cve_years[i]) if cve_years else set() for i in range(n)
+        }
+        self.max_cve_year_gap = max(0, max_cve_year_gap)
+        self.stale_cve_cutoff_year = stale_cve_cutoff_year
 
     def find(self, x: int) -> int:
         while self.parent[x] != x:
@@ -73,7 +87,7 @@ class _UnionFind:
         return x
 
     def can_union(self, a: int, b: int, *, exact_cve: bool = False) -> bool:
-        """Guard against transitive over-grouping across unrelated CVEs, multi-CVE posts, or runaway chains."""
+        """Guard against transitive over-grouping across unrelated CVEs, stale CVE eras, multi-CVE posts, or runaway chains."""
         ra, rb = self.find(a), self.find(b)
         if ra == rb:
             return True
@@ -84,6 +98,17 @@ class _UnionFind:
         # Never bridge two components that already represent distinct single CVEs
         if ca and cb and ca != cb:
             return False
+        # Never combine CVEs spanning more than max_cve_year_gap calendar years (e.g. 2022 + 2026)
+        ya, yb = self.cve_years[ra], self.cve_years[rb]
+        if ya and yb:
+            combined_years = ya | yb
+            if (max(combined_years) - min(combined_years)) > self.max_cve_year_gap:
+                return False
+        # Never merge a fresh zero-CVE story into an isolated stale-CVE component via heuristic matching
+        if not exact_cve and self.stale_cve_cutoff_year is not None and bool(ya) != bool(yb):
+            present_years = ya or yb
+            if max(present_years) < self.stale_cve_cutoff_year:
+                return False
         # Cap non-exact-CVE heuristic clusters to prevent snowball chaining across unrelated items
         if not exact_cve and (self.size[ra] + self.size[rb]) > 8:
             return False
@@ -103,6 +128,7 @@ class _UnionFind:
         self.reasons[ra].update(self.reasons[rb])
         self.reasons[ra].add(reason)
         self.focused_cves[ra].update(self.focused_cves[rb])
+        self.cve_years[ra].update(self.cve_years[rb])
         self.is_multi_cve[ra] = self.is_multi_cve[ra] or self.is_multi_cve[rb]
         return True
 
@@ -497,14 +523,35 @@ def rebuild_clusters(db: Database, *, window_days: int | None = None) -> int:
     sources = db.list_sources()
     trust_map = {s.id: s.trust_weight for s in sources}
 
-    all_cve_ids = sorted({c for a in articles for c in a.cves})
+    n = len(articles)
+    pub_times = [_parse_iso(a.published_at) for a in articles]
+    ref_year = max((dt.year for dt in pub_times), default=datetime.now(timezone.utc).year)
+    max_year_gap = settings.cve_cluster_year_gap
+    max_age_years = settings.cve_max_age_years
+    stale_cutoff_year = ref_year - max_age_years
+
+    # Filter out stale historical background CVEs (e.g. 2022 CVEs cited inside a 2026 advisory/roundup)
+    # on both freshly ingested and legacy cached articles.
+    effective_cves = [
+        filter_stale_cves(
+            a.cves,
+            title=a.title,
+            url=a.url,
+            reference_year=pub_times[idx].year,
+            max_year_gap=max_year_gap,
+            max_age_years=max_age_years,
+        )
+        for idx, a in enumerate(articles)
+    ]
+
+    all_cve_ids = sorted({c for c_list in effective_cves for c in c_list})
     cves_map: dict[str, CveEnrichment] = db.get_cves_map(all_cve_ids)
 
-    n = len(articles)
     # Strict single-CVE anchoring: any post mentioning >=2 CVEs is treated as a multi-CVE roundup/combined advisory
     # so it never glues separate single-CVE clusters together (e.g. NemesIIS vs IIS2Bleed vs HTTP.sys).
-    is_multi_cve = [len(a.cves) >= 2 for a in articles]
-    focused_cves = [set(a.cves) if len(a.cves) == 1 else set() for a in articles]
+    is_multi_cve = [len(c_list) >= 2 for c_list in effective_cves]
+    focused_cves = [set(c_list) if len(c_list) == 1 else set() for c_list in effective_cves]
+    cve_years = [{y for cid in c_list if (y := cve_year(cid)) is not None} for c_list in effective_cves]
     named_vulns = [{v.lower() for v in extract_named_vulnerabilities(a.title, a.summary)} for a in articles]
     # Re-extract clean vendors from title+summary (strips publisher attribution like "Cisco Talos" on cached articles)
     clean_vendors = [
@@ -512,16 +559,22 @@ def rebuild_clusters(db: Database, *, window_days: int | None = None) -> int:
         for a in articles
     ]
 
-    uf = _UnionFind(n, focused_cves=focused_cves, is_multi_cve=is_multi_cve)
-    pub_times = [_parse_iso(a.published_at) for a in articles]
+    uf = _UnionFind(
+        n,
+        focused_cves=focused_cves,
+        is_multi_cve=is_multi_cve,
+        cve_years=cve_years,
+        max_cve_year_gap=max_year_gap,
+        stale_cve_cutoff_year=stale_cutoff_year,
+    )
     tfidf_vecs = _build_tfidf_vectors(articles)
 
     # Stage 1A: Deterministic single-CVE correlation (only 1-CVE articles share an exact CVE cluster)
     cve_index: dict[str, list[int]] = {}
-    for idx, art in enumerate(articles):
-        if len(art.cves) != 1:
+    for idx, c_list in enumerate(effective_cves):
+        if len(c_list) != 1:
             continue
-        cve_index.setdefault(art.cves[0], []).append(idx)
+        cve_index.setdefault(c_list[0], []).append(idx)
     for cid, indices in cve_index.items():
         if len(indices) > 1:
             base = indices[0]
@@ -534,7 +587,7 @@ def rebuild_clusters(db: Database, *, window_days: int | None = None) -> int:
         vec_i = _specific_vectors(articles[i])
         actors_i = set(articles[i].threat_actors)
         vendors_i = set(clean_vendors[i])
-        cves_i = set(articles[i].cves)
+        cves_i = set(effective_cves[i])
         names_i = named_vulns[i]
 
         for j in range(i + 1, n):
@@ -545,7 +598,7 @@ def rebuild_clusters(db: Database, *, window_days: int | None = None) -> int:
             if delta_days > 8.0:
                 continue
 
-            cves_j = set(articles[j].cves)
+            cves_j = set(effective_cves[j])
             names_j = named_vulns[j]
 
             # Multi-CVE posts only merge with other multi-CVE posts covering substantially the same CVE set
@@ -571,6 +624,10 @@ def rebuild_clusters(db: Database, *, window_days: int | None = None) -> int:
                 # Require unambiguous codename match (avoid merging multi-codename posts into 1-CVE cluster)
                 if len(names_i) == 1 and len(names_j) == 1 and names_i == names_j:
                     uf.union(i, j, "vuln_name_match")
+                    continue
+                # Never pull a fresh zero-CVE story into an older CVE (> max_year_gap old) via loose TF-IDF
+                present_years = cve_years[i] or cve_years[j]
+                if present_years and max(present_years) < (ref_year - max_year_gap):
                     continue
                 if delta_days <= 4.0 and _cosine(tfidf_vecs[i], tfidf_vecs[j]) >= 0.55:
                     uf.union(i, j, "tfidf_semantic_match")
@@ -617,8 +674,8 @@ def rebuild_clusters(db: Database, *, window_days: int | None = None) -> int:
         members = [articles[idx] for idx in member_indices]
         members.sort(key=lambda a: a.published_at, reverse=True)
 
-        # Aggregate entities (using publisher-stripped clean_vendors)
-        cves = sorted({c for m in members for c in m.cves})
+        # Aggregate entities (using stale-filtered CVEs newest-first + publisher-stripped clean_vendors)
+        cves = sort_cves_newest_first({c for idx in member_indices for c in effective_cves[idx]})
         mitre = sorted({t for m in members for t in m.mitre_techniques})
         actors = sorted({ac for m in members for ac in m.threat_actors})
         vendors = sorted({v for idx in member_indices for v in clean_vendors[idx]})
