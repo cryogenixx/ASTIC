@@ -201,14 +201,22 @@ def parse_cisa_kev_json(
     entries: list[dict[str, str]] = []
     for v in sorted_vulns[:limit]:
         cve_id = str(v.get("cveID", "")).upper()
-        vendor = v.get("vendorProject", "")
-        product = v.get("product", "")
-        vuln_name = v.get("vulnerabilityName", "")
+        vendor = str(v.get("vendorProject", "")).strip()
+        product = str(v.get("product", "")).strip()
+        vuln_name = str(v.get("vulnerabilityName", "")).strip()
         short_desc = v.get("shortDescription", "")
         action = v.get("requiredAction", "")
         due = v.get("dueDate", "")
         ransomware = v.get("knownRansomwareCampaignUse", "Unknown")
-        title = f"CISA KEV: {cve_id} — {vendor} {product} {vuln_name}".strip()
+        if vuln_name and (
+            (product and product.lower() in vuln_name.lower())
+            or (vendor and vuln_name.lower().startswith(vendor.lower()))
+        ):
+            name_part = vuln_name
+        else:
+            prefix = f"{vendor} {product}".strip() if vendor and vendor.lower() not in product.lower() else product
+            name_part = f"{prefix} {vuln_name}".strip()
+        title = f"CISA KEV: {cve_id} — {name_part}".strip(" —")
         summary = (
             f"{short_desc} Required action: {action} "
             f"(Due: {due}; Ransomware use: {ransomware}). Actively exploited in the wild."

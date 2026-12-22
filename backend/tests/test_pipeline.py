@@ -704,7 +704,226 @@ class ASTICPipelineTests(unittest.TestCase):
         self.assertIn("ASP.NET", aspnet_cluster.title)
 
         self.assertEqual(httpsys_cluster.article_count, 1)
-        self.assertIn("Windows HTTP.sys", httpsys_cluster.summary)
+        self.assertIn("Windows HTTP.sys", httpsys_cluster.title)
+
+    def test_clustering_screenshot_regressions_fixed(self) -> None:
+        from astic.clustering import rebuild_clusters
+        from astic.extraction import extract_entities
+        from astic.ingestion import parse_cisa_kev_json
+        from astic.models import CveEnrichment, SourceCreate
+
+        # 1. CISA KEV parser should never duplicate vendor/product prefixes already present in vulnerabilityName
+        kev_payload = json.dumps(
+            {
+                "title": "CISA KEV",
+                "vulnerabilities": [
+                    {
+                        "cveID": "CVE-2026-142383",
+                        "vendorProject": "Fortinet",
+                        "product": "FortiWeb",
+                        "vulnerabilityName": "Fortinet FortiWeb Path Traversal Vulnerability",
+                        "dateAdded": "2026-12-21",
+                        "shortDescription": "Fortinet FortiWeb contains a path traversal vulnerability.",
+                        "requiredAction": "Apply mitigations.",
+                        "dueDate": "2027-01-11",
+                        "knownRansomwareCampaignUse": "Unknown",
+                    }
+                ],
+            }
+        ).encode("utf-8")
+        _, kev_entries, _ = parse_cisa_kev_json(kev_payload)
+        self.assertEqual(
+            kev_entries[0]["title"],
+            "CISA KEV: CVE-2026-142383 — Fortinet FortiWeb Path Traversal Vulnerability",
+        )
+        self.assertNotIn("Fortinet FortiWeb Fortinet FortiWeb", kev_entries[0]["title"])
+
+        src_kev = self.db.create_source(
+            SourceCreate(
+                name="CISA KEV",
+                url="https://cisa.test/kev",
+                feed_type="cisa_kev_json",
+                category="cve_kev",
+                trust_weight=1.4,
+            )
+        )
+        src_cs = self.db.create_source(
+            SourceCreate(
+                name="CrowdStrike Blog",
+                url="https://cs.test/rss",
+                category="adversary_campaign",
+                trust_weight=1.25,
+            )
+        )
+        src_news = self.db.create_source(
+            SourceCreate(
+                name="BleepingComputer",
+                url="https://bc.test/rss",
+                category="news",
+                trust_weight=1.1,
+            )
+        )
+
+        # Advisory IDs must not be mistaken for vulnerability codenames, while IIS2Bleed/NemesIIS are detected
+        from astic.extraction import extract_named_vulnerabilities
+
+        self.assertEqual(
+            extract_named_vulnerabilities("FG-IR-26-041: Critical Pre-Auth RCE in FortiOS", ""),
+            [],
+        )
+        self.assertEqual(
+            extract_named_vulnerabilities("PAN-SA-2026-0018: Critical SQL Injection in Expedition", ""),
+            [],
+        )
+        self.assertIn(
+            "IIS2Bleed",
+            extract_named_vulnerabilities("IIS2Bleed (CVE-2026-145705) actively exploited on exposed IIS hosts", ""),
+        )
+
+        def _add(source_id: int, ext_id: str, title: str, summary: str, url: str, cat: str = "news") -> None:
+            ext = extract_entities(title, summary, url, source_category=cat)
+            self.db.upsert_article(
+                {
+                    "source_id": source_id,
+                    "external_id": ext_id,
+                    "title": title,
+                    "url": url,
+                    "summary": summary,
+                    "published_at": "2026-12-21T14:00:00Z",
+                    "cves": ext.cves,
+                    "mitre_techniques": ext.mitre_techniques,
+                    "attack_vectors": ext.attack_vectors,
+                    "threat_actors": ext.threat_actors,
+                    "vendors": ext.vendors,
+                    "exploit_signals": ext.exploit_signals,
+                }
+            )
+
+        # Promotional headline + authoritative KEV for CVE-2026-142748 (NemesIIS)
+        _add(
+            src_cs.id,
+            "cs-promo",
+            "How the Falcon Platform Defends Against CVE-2026-142748 (NemesIIS)",
+            "CrowdStrike Falcon detects exploitation attempts against CVE-2026-142748 (NemesIIS) on Windows servers.",
+            "https://crowdstrike.com/blog/nemesiis",
+            "adversary_campaign",
+        )
+        _add(
+            src_kev.id,
+            "kev-nemesiis",
+            "CISA KEV: CVE-2026-142748 — Microsoft .NET Framework Code Injection Vulnerability",
+            "Microsoft .NET Framework contains a code injection vulnerability exploited as NemesIIS.",
+            "https://cisa.gov/kev/CVE-2026-142748",
+            "kev",
+        )
+        # Separate CVE-2026-145705 (IIS2Bleed)
+        _add(
+            src_news.id,
+            "bc-iis2bleed",
+            "IIS2Bleed (CVE-2026-145705) actively exploited on exposed IIS hosts",
+            "Attackers are scanning for CVE-2026-145705 (IIS2Bleed) in Microsoft HTTP.sys.",
+            "https://bc.test/iis2bleed",
+        )
+        # Dual-CVE combined post mentioning BOTH NemesIIS and IIS2Bleed — must NOT merge them!
+        _add(
+            src_news.id,
+            "bc-dual",
+            "Comparing NemesIIS (CVE-2026-142748) and IIS2Bleed (CVE-2026-145705) Exploitation Waves",
+            "Defenders face dual IIS threats from CVE-2026-142748 and CVE-2026-145705.",
+            "https://bc.test/dual-iis",
+        )
+        # Zero-CVE Microsoft / C2 tradecraft post — must NOT get vacuumed into NemesIIS via vendor_vector_match!
+        _add(
+            src_cs.id,
+            "cs-c2",
+            "New Cobalt Strike C2 Beacon Loader Targets Microsoft Active Directory",
+            "Malware tradecraft analysis of a new C2 implant abusing Microsoft Windows services.",
+            "https://crowdstrike.com/blog/c2-loader",
+            "adversary_campaign",
+        )
+        # Multi-CVE CISA KEV roundup — must keep its roundup headline (NOT overwritten by ADOdb!)
+        _add(
+            src_news.id,
+            "bc-kev-roundup",
+            "CISA Adds 22 New Vulnerabilities to Its Known Exploited Vulnerabilities Catalog",
+            "CISA added CVE-2025-46337, CVE-2026-123903, and CVE-2026-142119 to the KEV catalog today.",
+            "https://bc.test/cisa-adds-22",
+        )
+        # Legacy cached KEV row with duplicated vendor/product prefix
+        _add(
+            src_kev.id,
+            "kev-legacy-dup",
+            "CISA KEV: CVE-2026-123903 — Broadcom VMware vCenter Server Broadcom VMware vCenter Server Improper Authentication Vulnerability",
+            "Broadcom VMware vCenter Server Broadcom VMware vCenter Server contains an improper authentication vulnerability.",
+            "https://cisa.gov/kev/CVE-2026-123903",
+            "kev",
+        )
+
+        self.db.upsert_cve(
+            CveEnrichment(
+                cve_id="CVE-2026-142748",
+                cvss_score=9.8,
+                epss_score=0.91,
+                in_kev=True,
+                exploit_maturity="weaponized_kev",
+                vuln_name="Microsoft .NET Framework Code Injection Vulnerability",
+            )
+        )
+        self.db.upsert_cve(
+            CveEnrichment(
+                cve_id="CVE-2025-46337",
+                cvss_score=9.8,
+                epss_score=0.80,
+                in_kev=True,
+                exploit_maturity="weaponized_kev",
+                vuln_name="ADOdb SQL Injection Vulnerability",
+            )
+        )
+        self.db.upsert_cve(
+            CveEnrichment(
+                cve_id="CVE-2026-123903",
+                cvss_score=9.1,
+                epss_score=0.62,
+                in_kev=True,
+                exploit_maturity="weaponized_kev",
+                vuln_name="Broadcom VMware vCenter Server Improper Authentication Vulnerability",
+            )
+        )
+
+        rebuild_clusters(self.db)
+        clusters = self.db.list_clusters(limit=30)
+
+        # NemesIIS stays strictly CVE-2026-142748 (2 items: KEV + CS promo), non-promotional authoritative title
+        nemesiis = next(c for c in clusters if c.cves == ["CVE-2026-142748"])
+        self.assertEqual(nemesiis.article_count, 2)
+        self.assertEqual(
+            nemesiis.title,
+            "NemesIIS (CVE-2026-142748) — Microsoft .NET Framework Code Injection Vulnerability",
+        )
+        self.assertNotIn("How the Falcon Platform", nemesiis.title)
+
+        # IIS2Bleed stays in its own cluster
+        iis2bleed = next(c for c in clusters if c.cves == ["CVE-2026-145705"])
+        self.assertEqual(iis2bleed.article_count, 1)
+        self.assertIn("IIS2Bleed", iis2bleed.title)
+
+        # Zero-CVE C2 post stays out of NemesIIS
+        c2_cluster = next(c for c in clusters if "Cobalt Strike" in c.title)
+        self.assertEqual(c2_cluster.cves, [])
+
+        # Multi-CVE roundup keeps its roundup headline rather than ADOdb
+        roundup = next(c for c in clusters if "CISA Adds 22 New Vulnerabilities" in c.title)
+        self.assertNotIn("ADOdb", roundup.title)
+        self.assertGreaterEqual(len(roundup.cves), 3)
+
+        # Legacy duplicated KEV title/summary gets cleaned cleanly
+        vcenter = next(c for c in clusters if c.cves == ["CVE-2026-123903"])
+        self.assertEqual(
+            vcenter.title,
+            "CVE-2026-123903 — Broadcom VMware vCenter Server Improper Authentication Vulnerability",
+        )
+        self.assertNotIn("Broadcom VMware vCenter Server Broadcom VMware", vcenter.title)
+        self.assertNotIn("Broadcom VMware vCenter Server Broadcom VMware", vcenter.summary)
 
 
 if __name__ == "__main__":

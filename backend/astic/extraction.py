@@ -328,7 +328,10 @@ def extract_named_vulnerabilities(title: str, summary: str = "") -> list[str]:
             return
         if low in NON_VULN_CAMELCASE or low in seen_lower:
             return
-        if low.startswith("cve-") or low.startswith("cwe-") or low.startswith("http"):
+        if low.startswith(("cve-", "cwe-", "ghsa-", "zdi-", "vu#", "cert-", "http")):
+            return
+        # Exclude vendor advisory IDs (e.g. FG-IR-26-041, PAN-SA-2026-0018, MSRC-2026-01, CISCO-SA-...)
+        if re.match(r"^[A-Z]{2,8}(?:-[A-Z0-9]{1,6})*-\d{2,6}$", cleaned):
             return
         if cleaned.isdigit() or re.match(r"^v?\d+(?:\.\d+)+$", low):
             return
@@ -347,11 +350,11 @@ def extract_named_vulnerabilities(title: str, summary: str = "") -> list[str]:
             for m in pat.finditer(src):
                 _maybe_add(m.group(1))
 
-    # Pass 2: Distinctive mixed-case / CamelCase codename in the title (e.g. NemesIIS, RegreSSHion, Log4Shell)
+    # Pass 2: Distinctive mixed-case / CamelCase codename in the title (e.g. NemesIIS, IIS2Bleed, RegreSSHion, Log4Shell)
     if title.strip():
         for m in EXPLICIT_VULN_NAME_PATTERNS[2].finditer(title):
             _maybe_add(m.group(1))
-        for m in re.finditer(r"\b([A-Z][a-z]+[0-9][A-Z][A-Za-z]+)\b", title):
+        for m in re.finditer(r"\b([A-Za-z]{2,}[0-9][A-Z][A-Za-z]+)\b", title):
             _maybe_add(m.group(1))
 
     return found[:3]
