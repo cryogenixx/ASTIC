@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Literal
+from typing import Any, Literal
 from pydantic import BaseModel, Field, HttpUrl
 
 
@@ -27,6 +27,10 @@ FeedType = Literal[
     "malwarebazaar_csv",
     "text_ip_list",
     "text_url_list",
+    "k8s_cve_json",
+    "apple_security_html",
+    "broadcom_vmsa_json",
+    "redhat_cvrf_json",
 ]
 
 ExploitMaturity = Literal[
@@ -51,7 +55,7 @@ CATEGORY_LABELS: dict[str, str] = {
 }
 
 EXPLOIT_MATURITY_LABELS: dict[str, str] = {
-    "weaponized_kev": "Weaponized (CISA KEV)",
+    "weaponized_kev": "Weaponized (KEV)",
     "active_exploitation": "Active Exploitation",
     "poc_available": "PoC Observed",
     "unproven": "Unproven",
@@ -120,6 +124,15 @@ class CveEnrichment(BaseModel):
     vuln_name: str | None = None
     description: str | None = None
     poc_references: list[str] = Field(default_factory=list)
+    ssvc_exploitation: str | None = None
+    ssvc_automatable: str | None = None
+    ssvc_technical_impact: str | None = None
+    in_vulncheck_kev: bool = False
+    vulncheck_xdb_count: int = 0
+    has_nuclei_template: bool = False
+    nuclei_template_url: str | None = None
+    cpes: list[str] = Field(default_factory=list)
+    affected_products: list[str] = Field(default_factory=list)
     updated_at: str | None = None
 
 
@@ -165,6 +178,13 @@ class ThreatActorProfileOut(BaseModel):
     source: str = "ETDA Threat Group Cards"
 
 
+class ClusterRelevanceOut(BaseModel):
+    profile_id: int | None = None
+    profile_name: str
+    score: float = 0.0
+    matched_reasons: list[str] = Field(default_factory=list)
+
+
 class ClusterOut(BaseModel):
     id: int
     cluster_key: str
@@ -192,6 +212,7 @@ class ClusterOut(BaseModel):
     first_seen: str
     last_seen: str
     articles: list[ArticleOut] = Field(default_factory=list)
+    relevance: ClusterRelevanceOut | None = None
 
 
 class FeedTestRequest(BaseModel):
@@ -618,6 +639,7 @@ class IOCOut(BaseModel):
     ttl_days: int
     status: IOCStatus = "active"
     is_expired: bool = False
+    enrichment: dict[str, Any] = Field(default_factory=dict)
 
 
 class RansomwareVictimCreate(BaseModel):
@@ -675,6 +697,78 @@ class OrgWatchProfileUpdate(BaseModel):
     org_domains: list[str] | None = None
     sectors: list[str] | None = None
     peer_keywords: list[str] | None = None
+
+
+class ClientProfileBase(BaseModel):
+    name: str = Field(..., min_length=1, max_length=120)
+    description: str = Field(default="", max_length=500)
+    sectors: list[str] = Field(default_factory=list)
+    countries: list[str] = Field(default_factory=list)
+    vendors: list[str] = Field(default_factory=list)
+    products: list[str] = Field(default_factory=list)
+    domains: list[str] = Field(default_factory=list)
+    keywords: list[str] = Field(default_factory=list)
+
+
+class ClientProfileCreate(ClientProfileBase):
+    pass
+
+
+class ClientProfileUpdate(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=120)
+    description: str | None = Field(default=None, max_length=500)
+    sectors: list[str] | None = None
+    countries: list[str] | None = None
+    vendors: list[str] | None = None
+    products: list[str] | None = None
+    domains: list[str] | None = None
+    keywords: list[str] | None = None
+
+
+class ClientProfileOut(ClientProfileBase):
+    id: int
+    created_at: str
+    updated_at: str
+
+
+class IntegrationOut(BaseModel):
+    id: str
+    name: str
+    category: str
+    requires_key: bool = True
+    configured: bool = False
+    key_source: str = "none"
+    masked_key: str | None = None
+    env_var: str | None = None
+    github_secret: str | None = None
+    signup_url: str
+    docs_url: str
+    free_tier: str
+    summary: str
+    capabilities: list[str] = Field(default_factory=list)
+    setup_steps: list[str] = Field(default_factory=list)
+    updated_at: str | None = None
+
+
+class IntegrationKeyUpdate(BaseModel):
+    api_key: str | None = Field(default=None, max_length=512)
+
+
+class IntegrationSaveResponse(BaseModel):
+    integration: IntegrationOut
+    unlocked_feeds: int = 0
+
+
+class IntegrationTestRequest(BaseModel):
+    api_key: str | None = Field(default=None, max_length=512)
+
+
+class IntegrationTestResponse(BaseModel):
+    ok: bool
+    provider_id: str
+    status_code: int | None = None
+    message: str
+    latency_ms: int | None = None
 
 
 class CqlHuntOut(BaseModel):

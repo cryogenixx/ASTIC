@@ -10,7 +10,7 @@ const CATEGORY_LABELS = {
 };
 
 const MATURITY_LABELS = {
-  weaponized_kev: "Weaponized (CISA KEV)",
+  weaponized_kev: "Weaponized (KEV)",
   active_exploitation: "Active Exploitation",
   poc_available: "PoC Observed",
   unproven: "Unproven",
@@ -37,11 +37,16 @@ const state = {
   selectedClusterId: null,
   alertsTab: "events",
   editingRuleId: null,
+  clientProfiles: [],
+  activeProfileId: "",
+  editingProfileId: null,
+  integrations: [],
   filters: {
     search: "",
     category: "",
     attack_vector: "",
     kev_only: false,
+    relevant_only: false,
     min_cvss: "",
     min_epss: "",
     exploit_maturity: "",
@@ -119,13 +124,136 @@ const STATIC_ACKS_KEY = "astic_pages_acked_v1";
 const STATIC_IOCS_KEY = "astic_pages_iocs_v1";
 const STATIC_PROFILE_KEY = "astic_pages_profile_v1";
 const STATIC_EXPOSURES_KEY = "astic_pages_exposures_v1";
+const STATIC_CLIENT_PROFILES_KEY = "astic_client_profiles_v1";
+const ACTIVE_PROFILE_KEY = "astic_active_profile_v1";
 let staticCache = null;
+
+function _termInText(term, haystackLower) {
+  const low = String(term || "").trim().toLowerCase();
+  if (!low) return false;
+  if (low.length <= 3) {
+    const escaped = low.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    return new RegExp(`(?<![a-z0-9])${escaped}(?![a-z0-9])`).test(haystackLower);
+  }
+  return haystackLower.includes(low);
+}
+
+function scoreClusterRelevanceJS(cluster, profile) {
+  if (!profile) return null;
+  const reasons = [];
+  let score = 0;
+  const clusterVendors = new Set((cluster.vendors || []).map((v) => String(v).toLowerCase()));
+  const cveCpes = [];
+  const cveProducts = [];
+  for (const cd of cluster.cve_details || []) {
+    cveCpes.push(...(cd.cpes || []));
+    cveProducts.push(...(cd.affected_products || []));
+  }
+  const cpesBlob = cveCpes.join(" ").toLowerCase();
+  const productsBlob = cveProducts.join(" ").toLowerCase();
+  const textParts = [
+    cluster.title || "",
+    cluster.summary || "",
+    cluster.primary_attack_vector || "",
+    (cluster.vendors || []).join(" "),
+    (cluster.cves || []).join(" "),
+    (cluster.threat_actors || []).join(" "),
+    productsBlob,
+    cpesBlob,
+  ];
+  for (const art of (cluster.articles || []).slice(0, 12)) {
+    textParts.push(art.title || "", (art.summary || "").slice(0, 400));
+  }
+  const fullText = textParts.join(" ").toLowerCase();
+
+  const prodHits = [];
+  for (const prod of profile.products || []) {
+    const low = String(prod || "").trim().toLowerCase();
+    if (!low) continue;
+    const cpeTok = low.replace(/[^a-z0-9._-]+/g, "_");
+    if (cpesBlob.includes(low) || cpesBlob.includes(cpeTok) || _termInText(prod, productsBlob)) {
+      prodHits.push(`CPE/Product: ${prod}`);
+    } else if (_termInText(prod, fullText)) {
+      prodHits.push(`Product: ${prod}`);
+    }
+  }
+  if (prodHits.length) {
+    score += Math.min(45, 28 + (prodHits.length - 1) * 9);
+    reasons.push(...prodHits.slice(0, 3));
+  }
+
+  const venHits = [];
+  for (const ven of profile.vendors || []) {
+    const low = String(ven || "").trim().toLowerCase();
+    if (!low) continue;
+    if (clusterVendors.has(low) || cpesBlob.includes(`:${low}:`) || _termInText(ven, fullText)) {
+      venHits.push(`Stack: ${ven}`);
+    }
+  }
+  if (venHits.length) {
+    score += Math.min(35, 22 + (venHits.length - 1) * 7);
+    reasons.push(...venHits.slice(0, 3));
+  }
+
+  const domHits = [];
+  for (const dom of profile.domains || []) {
+    const low = String(dom || "").trim().toLowerCase();
+    if (low && fullText.includes(low)) domHits.push(`Domain: ${dom}`);
+  }
+  if (domHits.length) {
+    score += Math.min(30, 25 + (domHits.length - 1) * 5);
+    reasons.push(...domHits.slice(0, 2));
+  }
+
+  const actorSectors = (cluster.actor_profiles || []).flatMap((p) => p.target_sectors || []).join(" ").toLowerCase();
+  const actorCountries = (cluster.actor_profiles || []).flatMap((p) => p.target_countries || []).join(" ").toLowerCase();
+
+  const secHits = [];
+  for (const sec of profile.sectors || []) {
+    if (_termInText(sec, actorSectors) || _termInText(sec, fullText)) secHits.push(`Sector: ${sec}`);
+  }
+  if (secHits.length) {
+    score += Math.min(20, 14 + (secHits.length - 1) * 6);
+    reasons.push(...secHits.slice(0, 2));
+  }
+
+  const geoHits = [];
+  for (const geo of profile.countries || []) {
+    if (_termInText(geo, actorCountries) || _termInText(geo, fullText)) geoHits.push(`Region: ${geo}`);
+  }
+  if (geoHits.length) {
+    score += Math.min(12, 10 + (geoHits.length - 1) * 2);
+    reasons.push(...geoHits.slice(0, 2));
+  }
+
+  const kwHits = [];
+  for (const kw of profile.keywords || []) {
+    if (_termInText(kw, fullText)) kwHits.push(`Keyword: ${kw}`);
+  }
+  if (kwHits.length) {
+    score += Math.min(20, 12 + (kwHits.length - 1) * 4);
+    reasons.push(...kwHits.slice(0, 2));
+  }
+
+  if (score > 0) {
+    if (cluster.has_kev || (cluster.cve_details || []).some((d) => d.in_vulncheck_kev)) score += 10;
+    else if (cluster.exploit_maturity === "active_exploitation" || cluster.exploit_maturity === "weaponized_kev") score += 6;
+    else if ((cluster.max_cvss || 0) >= 8.5) score += 4;
+  }
+
+  return {
+    profile_id: profile.id,
+    profile_name: profile.name,
+    score: Math.round(Math.min(100, score) * 10) / 10,
+    matched_reasons: reasons.slice(0, 6),
+  };
+}
 
 async function ensureStaticData() {
   if (staticCache) return staticCache;
   const bust = `?v=${encodeURIComponent(window.ASTIC_SITE_META?.generated_at || "1")}`;
   const optJson = (u, fallback) => fetch(u).then((r) => (r.ok ? r.json() : fallback)).catch(() => fallback);
-  const [meta, stats, clusters, defaultSources, digests, alerts, misp, defaultIocs, adversary, hunts, kev] = await Promise.all([
+  const [meta, stats, clusters, defaultSources, digests, alerts, misp, defaultIocs, adversary, hunts, kev, integrations] = await Promise.all([
     fetch(`./api-data/meta.json${bust}`).then((r) => r.json()),
     fetch(`./api-data/stats.json${bust}`).then((r) => r.json()),
     fetch(`./api-data/clusters.json${bust}`).then((r) => r.json()),
@@ -137,6 +265,7 @@ async function ensureStaticData() {
     optJson(`./api-data/adversary.json${bust}`, { profile: { org_domains: [], sectors: [], peer_keywords: [] }, ransomware: [], exposures: [] }),
     optJson(`./api-data/hunts.json${bust}`, {}),
     optJson(`./api-data/kev.json${bust}`, { total_kev: 0, cves: [], bulletins: [] }),
+    optJson(`./api-data/integrations.json${bust}`, []),
   ]);
 
   let sources = defaultSources;
@@ -144,6 +273,7 @@ async function ensureStaticData() {
   let iocs = defaultIocs || [];
   let profile = adversary.profile || { org_domains: ["corp.example"], sectors: ["Technology", "Financial"], peer_keywords: [] };
   let exposures = adversary.exposures || [];
+  let clientProfiles = [];
   let ackedIds = new Set();
   try {
     const savedSrc = localStorage.getItem(STATIC_SOURCES_KEY);
@@ -158,6 +288,8 @@ async function ensureStaticData() {
     if (savedProfile) profile = JSON.parse(savedProfile);
     const savedExposures = localStorage.getItem(STATIC_EXPOSURES_KEY);
     if (savedExposures) exposures = JSON.parse(savedExposures);
+    const savedClientProfiles = localStorage.getItem(STATIC_CLIENT_PROFILES_KEY);
+    if (savedClientProfiles) clientProfiles = JSON.parse(savedClientProfiles);
   } catch {
     // ignore storage errors
   }
@@ -182,6 +314,8 @@ async function ensureStaticData() {
     exposures,
     hunts,
     kev,
+    integrations,
+    clientProfiles,
   };
   return staticCache;
 }
@@ -196,6 +330,7 @@ function persistStaticSandbox() {
     localStorage.setItem(STATIC_IOCS_KEY, JSON.stringify(staticCache.iocs));
     localStorage.setItem(STATIC_PROFILE_KEY, JSON.stringify(staticCache.profile));
     localStorage.setItem(STATIC_EXPOSURES_KEY, JSON.stringify(staticCache.exposures));
+    localStorage.setItem(STATIC_CLIENT_PROFILES_KEY, JSON.stringify(staticCache.clientProfiles || []));
   } catch {
     // ignore storage errors
   }
@@ -273,6 +408,8 @@ async function staticApiFetch(path, options = {}) {
     const kevOnly = qs.get("kev_only") === "true";
     const minCvss = qs.get("min_cvss") ? parseFloat(qs.get("min_cvss")) : null;
     const minEpss = qs.get("min_epss") ? parseFloat(qs.get("min_epss")) : null;
+    const profileId = qs.get("profile_id") ? Number(qs.get("profile_id")) : null;
+    const relevantOnly = qs.get("relevant_only") === "true";
     const sort = qs.get("sort") || "priority";
 
     if (q) {
@@ -298,7 +435,30 @@ async function staticApiFetch(path, options = {}) {
     if (minCvss !== null) list = list.filter((c) => c.max_cvss !== null && c.max_cvss >= minCvss);
     if (minEpss !== null) list = list.filter((c) => c.max_epss !== null && c.max_epss >= minEpss);
 
-    if (sort === "recent") {
+    const activeProf = profileId ? (data.clientProfiles || []).find((pr) => pr.id === profileId) : null;
+    if (activeProf) {
+      list = list.map((c) => ({ ...c, relevance: scoreClusterRelevanceJS(c, activeProf) }));
+      if (relevantOnly) {
+        list = list.filter((c) => c.relevance && c.relevance.score > 0);
+      }
+    } else {
+      list = list.map((c) => ({ ...c, relevance: null }));
+    }
+
+    if (sort === "relevance") {
+      list.sort(
+        (a, b) =>
+          (b.relevance?.score ?? 0) - (a.relevance?.score ?? 0) ||
+          (b.priority_score ?? 0) - (a.priority_score ?? 0) ||
+          parseTimestampMs(b.last_seen) - parseTimestampMs(a.last_seen)
+      );
+    } else if (sort === "combined") {
+      list.sort((a, b) => {
+        const ca = (a.priority_score ?? 0) * 0.55 + (a.relevance?.score ?? 0) * 0.45;
+        const cb = (b.priority_score ?? 0) * 0.55 + (b.relevance?.score ?? 0) * 0.45;
+        return cb - ca || (b.priority_score ?? 0) - (a.priority_score ?? 0);
+      });
+    } else if (sort === "recent") {
       list.sort(
         (a, b) =>
           parseTimestampMs(b.last_seen || b.last_seen_at) - parseTimestampMs(a.last_seen || a.last_seen_at) ||
@@ -332,7 +492,9 @@ async function staticApiFetch(path, options = {}) {
     const cid = Number(clusterMatch[1]);
     const found = data.clusters.find((c) => c.id === cid);
     if (!found) throw new Error("Cluster not found");
-    return found;
+    const profileId = qs.get("profile_id") ? Number(qs.get("profile_id")) : null;
+    const activeProf = profileId ? (data.clientProfiles || []).find((pr) => pr.id === profileId) : null;
+    return activeProf ? { ...found, relevance: scoreClusterRelevanceJS(found, activeProf) } : { ...found, relevance: null };
   }
 
   if (p === "/api/sources" && method === "GET") {
@@ -633,6 +795,60 @@ async function staticApiFetch(path, options = {}) {
     return { ok: false, domain: qs.get("domain") || "", error: "Live Hudson Rock OSINT queries require the ASTIC backend server (blocked by browser CORS in offline static snapshots)." };
   }
 
+  if (p === "/api/iocs/enrich" && method === "POST") {
+    return { enriched_count: 0 };
+  }
+
+  if (p === "/api/integrations" && method === "GET") {
+    return [...(data.integrations || [])];
+  }
+  if (p.startsWith("/api/integrations/")) {
+    throw new Error("Saving or testing live API keys requires a self-hosted / local ASTIC server (keys are never stored in public GitHub Pages snapshots). See the GitHub Actions Secret steps below.");
+  }
+
+  if (p === "/api/profiles" && method === "GET") {
+    return [...(data.clientProfiles || [])];
+  }
+  if (p === "/api/profiles" && method === "POST") {
+    const list = data.clientProfiles || [];
+    const nextId = list.reduce((m, x) => Math.max(m, x.id || 0), 0) + 1;
+    const now = new Date().toISOString().replace(/\.\d+Z$/, "Z");
+    const created = {
+      id: nextId,
+      name: String(body.name || "Untitled Profile").trim(),
+      description: String(body.description || "").trim(),
+      sectors: Array.isArray(body.sectors) ? body.sectors : [],
+      countries: Array.isArray(body.countries) ? body.countries : [],
+      vendors: Array.isArray(body.vendors) ? body.vendors : [],
+      products: Array.isArray(body.products) ? body.products : [],
+      domains: Array.isArray(body.domains) ? body.domains : [],
+      keywords: Array.isArray(body.keywords) ? body.keywords : [],
+      created_at: now,
+      updated_at: now,
+    };
+    list.push(created);
+    data.clientProfiles = list;
+    persistStaticSandbox();
+    return created;
+  }
+  const profMatch = p.match(/^\/api\/profiles\/(\d+)$/);
+  if (profMatch) {
+    const pid = Number(profMatch[1]);
+    const list = data.clientProfiles || [];
+    const idx = list.findIndex((x) => x.id === pid);
+    if (idx === -1) throw new Error("Client profile not found");
+    if (method === "PUT") {
+      list[idx] = { ...list[idx], ...body, updated_at: new Date().toISOString().replace(/\.\d+Z$/, "Z") };
+      persistStaticSandbox();
+      return list[idx];
+    }
+    if (method === "DELETE") {
+      list.splice(idx, 1);
+      persistStaticSandbox();
+      return null;
+    }
+  }
+
   if (p === "/api/ingest" || p === "/api/demo/seed") {
     staticCache = null;
     await ensureStaticData();
@@ -674,6 +890,7 @@ async function apiFetch(path, options = {}) {
 }
 
 async function loadAll() {
+  await loadClientProfiles();
   await Promise.all([loadStats(), loadClusters(), loadSources(), loadAlerts()]);
 }
 
@@ -693,6 +910,10 @@ async function loadClusters() {
   if (f.min_cvss) params.set("min_cvss", f.min_cvss);
   if (f.min_epss) params.set("min_epss", f.min_epss);
   if (f.exploit_maturity) params.set("exploit_maturity", f.exploit_maturity);
+  if (state.activeProfileId) {
+    params.set("profile_id", String(state.activeProfileId));
+    if (f.relevant_only) params.set("relevant_only", "true");
+  }
   params.set("sort", f.sort);
 
   state.clusters = await apiFetch(`/api/clusters?${params.toString()}`);
@@ -876,6 +1097,18 @@ function renderClusters() {
         ...(c.vendors || []).slice(0, 3).map((v) => `<span class="pill">${escapeHtml(v)}</span>`),
       ].join("");
 
+      const hasVcKev = (c.cve_details || []).some((d) => d.in_vulncheck_kev);
+      const hasNuclei = (c.cve_details || []).some((d) => d.has_nuclei_template);
+      const ssvcActive = (c.cve_details || []).some((d) => (d.ssvc_exploitation || "").toLowerCase() === "active");
+      const rel = c.relevance;
+      const relHtml =
+        rel && rel.score > 0
+          ? `<div class="relevance-row">
+               <span class="relevance-badge" title="Profile Relevance Score (${escapeHtml(rel.profile_name)})">Relevance ${Math.round(rel.score)}/100</span>
+               ${(rel.matched_reasons || []).slice(0, 3).map((r) => `<span class="pill pill-relevance">${escapeHtml(r)}</span>`).join("")}
+             </div>`
+          : "";
+
       return `
         <article class="cluster-card tier-${escapeHtml(c.severity_tier)}" data-cluster-id="${c.id}" tabindex="0">
           <div class="score-col">
@@ -887,11 +1120,15 @@ function renderClusters() {
             <div class="cluster-kicker">
               <span class="vector-tag">${escapeHtml(c.primary_attack_vector)}</span>
               ${c.has_kev ? `<span class="kev-pill">CISA KEV</span>` : ""}
+              ${hasVcKev ? `<span class="vckev-pill" title="Listed in VulnCheck Known Exploited Vulnerabilities">VC-KEV</span>` : ""}
+              ${ssvcActive ? `<span class="ssvc-pill" title="CISA SSVC Exploitation: Active">SSVC: ACTIVE</span>` : ""}
+              ${hasNuclei ? `<span class="nuclei-pill" title="ProjectDiscovery Nuclei detection template available">Nuclei</span>` : ""}
               ${(c.cves || []).length >= 2 ? `<span class="roundup-pill" title="Combined advisory covering multiple CVEs">Multi-CVE Roundup (${c.cves.length})</span>` : ""}
               <span class="muted-text">${escapeHtml(cats)}</span>
             </div>
 
             <h3 class="cluster-title">${escapeHtml(c.title)}</h3>
+            ${relHtml}
             <p class="cluster-summary">${escapeHtml(c.summary)}</p>
 
             ${pills ? `<div class="entity-row">${pills}</div>` : ""}
@@ -945,7 +1182,8 @@ function renderClusters() {
 
 async function openClusterDrawer(clusterId) {
   state.selectedClusterId = clusterId;
-  const cluster = await apiFetch(`/api/clusters/${clusterId}`);
+  const profParam = state.activeProfileId ? `?profile_id=${encodeURIComponent(state.activeProfileId)}` : "";
+  const cluster = await apiFetch(`/api/clusters/${clusterId}${profParam}`);
   const tierEl = $("drawer-tier");
   tierEl.textContent = `${cluster.severity_tier.toUpperCase()} • ${Math.round(cluster.priority_score)}/100`;
   tierEl.className = `tier-badge ${cluster.severity_tier}`;
@@ -955,14 +1193,14 @@ async function openClusterDrawer(clusterId) {
     cluster.cve_details && cluster.cve_details.length
       ? `
       <section>
-        <h3 class="drawer-section-title">Vulnerability Telemetry (CVSS / EPSS / KEV / Exploit Maturity)</h3>
+        <h3 class="drawer-section-title">Vulnerability Telemetry (CVSS / EPSS / KEV / SSVC / Nuclei)</h3>
         <table class="cve-detail-table">
           <thead>
             <tr>
               <th>CVE</th>
               <th>CVSS</th>
               <th>EPSS</th>
-              <th>KEV / Maturity</th>
+              <th>KEV / SSVC / Maturity</th>
               <th>Details</th>
             </tr>
           </thead>
@@ -974,13 +1212,37 @@ async function openClusterDrawer(clusterId) {
                   d.epss_score !== null
                     ? `${(d.epss_score * 100).toFixed(1)}% <span class="muted-text">(p${Math.round((d.epss_percentile || 0) * 100)})</span>`
                     : "—";
-                const kev = d.in_kev
-                  ? `<span class="kev-pill">KEV</span>${d.kev_due_date ? `<div class="muted-text" style="margin-top:3px">Due ${escapeHtml(d.kev_due_date)}</div>` : ""}`
-                  : `<span class="mat-${escapeHtml(d.exploit_maturity)}">${escapeHtml(MATURITY_LABELS[d.exploit_maturity] || d.exploit_maturity)}</span>`;
-                const pocLinks = (d.poc_references || [])
-                  .slice(0, 2)
-                  .map((u) => `<div><a href="${escapeHtml(u)}" target="_blank" rel="noopener noreferrer">PoC / Exploit Ref</a></div>`)
-                  .join("");
+                const badges = [];
+                if (d.in_kev) {
+                  badges.push(`<span class="kev-pill">CISA KEV</span>`);
+                }
+                if (d.in_vulncheck_kev) {
+                  badges.push(`<span class="vckev-pill">VC-KEV${d.vulncheck_xdb_count ? ` (${d.vulncheck_xdb_count} XDB)` : ""}</span>`);
+                }
+                if (d.ssvc_exploitation) {
+                  badges.push(
+                    `<span class="ssvc-pill" title="CISA SSVC: Exploitation=${escapeHtml(d.ssvc_exploitation)}, Automatable=${escapeHtml(d.ssvc_automatable || "?")}, Impact=${escapeHtml(d.ssvc_technical_impact || "?")}">SSVC: ${escapeHtml(d.ssvc_exploitation.toUpperCase())}${d.ssvc_automatable === "yes" ? " · AUTO" : ""}</span>`
+                  );
+                }
+                if (!d.in_kev && !d.in_vulncheck_kev) {
+                  badges.push(`<span class="mat-${escapeHtml(d.exploit_maturity)}">${escapeHtml(MATURITY_LABELS[d.exploit_maturity] || d.exploit_maturity)}</span>`);
+                }
+                const kev = `
+                  <div style="display:flex;flex-direction:column;gap:4px;align-items:flex-start">
+                    ${badges.join("")}
+                    ${d.kev_due_date ? `<div class="muted-text">Due ${escapeHtml(d.kev_due_date)}</div>` : ""}
+                  </div>`;
+                const pocLinks = [
+                  ...(d.has_nuclei_template && d.nuclei_template_url
+                    ? [`<div><a href="${escapeHtml(d.nuclei_template_url)}" target="_blank" rel="noopener noreferrer" class="nuclei-link">Nuclei Detection Template ↗</a></div>`]
+                    : []),
+                  ...(d.poc_references || [])
+                    .slice(0, 2)
+                    .map((u) => `<div><a href="${escapeHtml(u)}" target="_blank" rel="noopener noreferrer">PoC / Exploit Ref ↗</a></div>`),
+                ].join("");
+                const affectedHtml = (d.affected_products || []).length
+                  ? `<div class="mono-meta" style="margin-top:4px">Affected: ${escapeHtml(d.affected_products.slice(0, 4).join(", "))}</div>`
+                  : "";
                 return `
                   <tr>
                     <td class="pill-cve">${escapeHtml(d.cve_id)}</td>
@@ -990,6 +1252,7 @@ async function openClusterDrawer(clusterId) {
                     <td>
                       ${d.vuln_name ? `<div style="font-weight:600;color:var(--text-primary);margin-bottom:3px">${escapeHtml(d.vuln_name)}</div>` : ""}
                       <div>${escapeHtml(d.description || "")}</div>
+                      ${affectedHtml}
                       ${d.cvss_vector ? `<div class="mono-meta" style="margin-top:4px">${escapeHtml(d.cvss_vector)}</div>` : ""}
                       ${pocLinks}
                     </td>
@@ -1094,6 +1357,19 @@ async function openClusterDrawer(clusterId) {
       </section>`
     : "";
 
+  const drawerRelHtml =
+    cluster.relevance && cluster.relevance.score > 0
+      ? `<div class="drawer-relevance-box">
+           <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+             <span class="relevance-badge">Relevance ${Math.round(cluster.relevance.score)}/100</span>
+             <strong style="font-size:12.5px">Profile: ${escapeHtml(cluster.relevance.profile_name)}</strong>
+           </div>
+           <div class="entity-row" style="margin-top:6px">
+             ${(cluster.relevance.matched_reasons || []).map((r) => `<span class="pill pill-relevance">${escapeHtml(r)}</span>`).join("")}
+           </div>
+         </div>`
+      : "";
+
   $("drawer-body").innerHTML = `
     <div>
       <div class="cluster-kicker" style="margin-bottom:8px">
@@ -1102,6 +1378,7 @@ async function openClusterDrawer(clusterId) {
         ${(cluster.cves || []).length >= 2 ? `<span class="roundup-pill">Multi-CVE Roundup (${cluster.cves.length})</span>` : ""}
       </div>
       <h2 class="drawer-title">${escapeHtml(cluster.title)}</h2>
+      ${drawerRelHtml}
       <div class="cluster-meta-line" style="margin:6px 0 10px">
         <span title="${escapeHtml(formatUtcTimestamp(cluster.first_seen))}">First published: <strong>${escapeHtml(formatShortDate(cluster.first_seen))}</strong></span>
         <span>•</span>
@@ -1952,12 +2229,29 @@ function wireEvents() {
     loadClusters();
   });
 
+  $("profile-select")?.addEventListener("change", (e) => {
+    state.activeProfileId = e.target.value;
+    try {
+      localStorage.setItem(ACTIVE_PROFILE_KEY, state.activeProfileId);
+    } catch {
+      // ignore storage errors
+    }
+    syncProfileBarState();
+    loadClusters();
+  });
+
+  $("filter-relevant-only")?.addEventListener("change", (e) => {
+    state.filters.relevant_only = e.target.checked;
+    loadClusters();
+  });
+
   $("btn-clear-filters").addEventListener("click", () => {
     state.filters = {
       search: "",
       category: "",
       attack_vector: "",
       kev_only: false,
+      relevant_only: false,
       min_cvss: "",
       min_epss: "",
       exploit_maturity: "",
@@ -1965,6 +2259,7 @@ function wireEvents() {
     };
     $("search-input").value = "";
     $("filter-kev").checked = false;
+    if ($("filter-relevant-only")) $("filter-relevant-only").checked = false;
     $("filter-cvss").value = "";
     $("filter-epss").value = "";
     $("filter-maturity").value = "";
@@ -1986,6 +2281,18 @@ function wireEvents() {
     await loadAll();
     showBanner(`Restored ${res.added} missing default feeds.`);
   });
+
+  // ---- Integrations & API Keys Modal ----
+  $("btn-integrations")?.addEventListener("click", openIntegrationsModal);
+  $("btn-close-integrations")?.addEventListener("click", () => $("integrations-modal").classList.add("hidden"));
+
+  // ---- Multi-Client Organization Profiles Modal ----
+  $("btn-profiles")?.addEventListener("click", openProfilesModal);
+  $("btn-close-profiles")?.addEventListener("click", () => $("profiles-modal").classList.add("hidden"));
+  $("profile-form")?.addEventListener("submit", handleProfileSubmit);
+  $("btn-cancel-profile-edit")?.addEventListener("click", resetProfileForm);
+  $("btn-export-profiles")?.addEventListener("click", handleExportProfiles);
+  $("profiles-import-file")?.addEventListener("change", handleImportProfiles);
 
   state.digestCadence = "trend_3d";
   document.querySelectorAll(".seg-tab[data-cadence]").forEach((btn) => {
@@ -2078,6 +2385,7 @@ function wireEvents() {
   $("ioc-search").addEventListener("input", loadIocs);
   $("ioc-type-filter").addEventListener("change", loadIocs);
   $("ioc-show-expired").addEventListener("change", loadIocs);
+  $("btn-enrich-iocs")?.addEventListener("click", handleEnrichIocs);
 
   // ---- CISA KEV Catalog Modal ----
   $("btn-kev-catalog")?.addEventListener("click", openKevModal);
@@ -2962,12 +3270,33 @@ async function loadIocs() {
       </thead>
       <tbody>
         ${iocs
-          .map(
-            (i) => `
+          .map((i) => {
+            const enr = i.enrichment || {};
+            const chips = [];
+            if (enr.shodan) {
+              const ports = (enr.shodan.ports || []).slice(0, 5).join(", ");
+              const vulns = (enr.shodan.vulns || []).length;
+              if (ports) chips.push(`<span class="pill" title="Shodan InternetDB open ports">Ports: ${escapeHtml(ports)}</span>`);
+              if (vulns) chips.push(`<span class="kev-pill" title="Shodan InternetDB known host CVEs">${vulns} CVEs</span>`);
+            }
+            if (enr.greynoise) {
+              if (enr.greynoise.riot) {
+                chips.push(`<span class="pill pill-riot" title="GreyNoise RIOT: Known benign business service (${escapeHtml(enr.greynoise.name || "RIOT")})">GN: RIOT (${escapeHtml(enr.greynoise.name || "Benign")})</span>`);
+              } else if (enr.greynoise.classification === "malicious") {
+                chips.push(`<span class="vckev-pill" title="GreyNoise classification: malicious">GN: MALICIOUS</span>`);
+              } else if (enr.greynoise.noise) {
+                chips.push(`<span class="pill" title="GreyNoise: Opportunistic internet scanner noise">GN: NOISE</span>`);
+              }
+            }
+            if (enr.otx && enr.otx.pulse_count > 0) {
+              chips.push(`<span class="pill pill-mitre" title="AlienVault OTX pulse sightings">OTX: ${enr.otx.pulse_count} pulses</span>`);
+            }
+            return `
           <tr style="${i.is_expired || i.status !== "active" ? "opacity:0.55" : ""}">
             <td>
               <div class="ioc-value-cell" title="${escapeHtml(i.value)}">${escapeHtml(i.value)}</div>
               <div class="mono-meta">${escapeHtml(i.malware_family || "—")} · ${escapeHtml(i.source_name)}</div>
+              ${chips.length ? `<div class="entity-row" style="margin-top:4px">${chips.join("")}</div>` : ""}
             </td>
             <td><span class="pill pill-cve">${escapeHtml(i.ioc_type.toUpperCase())}</span></td>
             <td class="mono-meta">${i.confidence}%</td>
@@ -2982,8 +3311,8 @@ async function loadIocs() {
                 <button class="btn btn-danger btn-sm" data-ioc-del="${i.id}" type="button">Del</button>
               </div>
             </td>
-          </tr>`
-          )
+          </tr>`;
+          })
           .join("")}
       </tbody>
     </table>
@@ -3030,6 +3359,486 @@ async function handleCreateIoc(e) {
   $("ioc-confidence").value = "85";
   await Promise.all([loadIocs(), loadStats()]);
   showBanner("Added contextual expiring IOC.");
+}
+
+async function handleEnrichIocs() {
+  if (window.ASTIC_STATIC_MODE) {
+    showBanner("Live Shodan/GreyNoise/OTX IOC lookups run on self-hosted ASTIC or GitHub Actions refreshes.");
+    return;
+  }
+  const btn = $("btn-enrich-iocs");
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = "Enriching...";
+  }
+  try {
+    const res = await apiFetch("/api/iocs/enrich?max_lookups=15", { method: "POST" });
+    await loadIocs();
+    showBanner(`Enriched ${res.enriched_count || 0} active IOC(s) with passive context.`);
+  } catch (err) {
+    showBanner(`IOC enrichment failed: ${err.message}`, true);
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = "Enrich IOCs";
+    }
+  }
+}
+
+/* ---- Self-Service Integrations & Free-Tier API Keys Modal ---- */
+
+async function openIntegrationsModal() {
+  $("integrations-modal").classList.remove("hidden");
+  await loadIntegrations();
+}
+
+async function loadIntegrations() {
+  state.integrations = await apiFetch("/api/integrations");
+  renderIntegrationsModal();
+}
+
+function renderIntegrationsModal() {
+  const banner = $("integrations-opsec-banner");
+  if (banner) {
+    if (window.ASTIC_STATIC_MODE) {
+      banner.innerHTML = `
+        <div class="scheduler-info">
+          <strong style="color:var(--accent-text)">Static GitHub Pages Mode (OPSEC Protected)</strong>
+          <span class="mono-meta">API keys are never stored in browser snapshots or public git repos. To enable optional free-tier keys on your fork, add the secret names below under <strong>GitHub Repo → Settings → Secrets and variables → Actions</strong>, or run ASTIC locally/self-hosted to enter keys directly in this UI.</span>
+        </div>`;
+    } else {
+      banner.innerHTML = `
+        <div class="scheduler-info">
+          <strong style="color:var(--accent-text)">Encrypted Local / Server Key Storage</strong>
+          <span class="mono-meta">Keys saved here are encrypted at rest in SQLite (Fernet) and masked in all responses. Environment variables (<code>ASTIC_*</code>) also work as a fallback.</span>
+        </div>`;
+    }
+  }
+
+  const wrap = $("integrations-list");
+  if (!wrap) return;
+  const items = state.integrations || [];
+  if (!items.length) {
+    wrap.innerHTML = `<div class="muted-text" style="padding:18px;text-align:center">No integration metadata loaded.</div>`;
+    return;
+  }
+
+  const sourceBadge = (p) => {
+    if (!p.requires_key) return `<span class="tier-badge low" style="margin:0">Always-On Keyless</span>`;
+    if (p.key_source === "ui") return `<span class="tier-badge low" style="margin:0">Configured (UI)</span>`;
+    if (p.key_source === "env") return `<span class="tier-badge medium" style="margin:0">Configured (Env)</span>`;
+    return `<span class="tier-badge info" style="margin:0">Not Configured</span>`;
+  };
+
+  wrap.innerHTML = items
+    .map((p) => {
+      const stepsHtml = (p.setup_steps || []).map((st) => `<li>${escapeHtml(st)}</li>`).join("");
+      const capsHtml = (p.capabilities || []).map((cap) => `<span class="pill">${escapeHtml(cap)}</span>`).join("");
+      const keyFormHtml = p.requires_key
+        ? `
+          <div class="integration-key-row">
+            <input
+              type="password"
+              class="integration-key-input"
+              data-int-input="${escapeHtml(p.id)}"
+              placeholder="${p.masked_key ? `Saved: ${escapeHtml(p.masked_key)} (enter new key to replace)` : `Paste your free ${escapeHtml(p.name)} API key...`}"
+              ${window.ASTIC_STATIC_MODE ? "disabled" : ""}
+            />
+            <button class="btn btn-primary btn-sm" type="button" data-int-save="${escapeHtml(p.id)}" ${window.ASTIC_STATIC_MODE ? "disabled" : ""}>Save Key</button>
+            <button class="btn btn-secondary btn-sm" type="button" data-int-test="${escapeHtml(p.id)}" ${window.ASTIC_STATIC_MODE ? "disabled" : ""}>Test</button>
+            ${p.key_source === "ui" ? `<button class="btn btn-ghost btn-sm" type="button" data-int-clear="${escapeHtml(p.id)}">Clear</button>` : ""}
+          </div>
+          <div class="helper-text" data-int-status="${escapeHtml(p.id)}"></div>
+          <div class="mono-meta" style="margin-top:4px">
+            Env / GitHub Actions Secret: <code>${escapeHtml(p.env_var || "")}</code>
+          </div>`
+        : `
+          <div class="integration-key-row">
+            <span class="mono-meta">Active automatically on every enrichment run — zero signup needed.</span>
+            ${!window.ASTIC_STATIC_MODE ? `<button class="btn btn-secondary btn-sm" type="button" data-int-test="${escapeHtml(p.id)}">Test Endpoint</button>` : ""}
+          </div>
+          <div class="helper-text" data-int-status="${escapeHtml(p.id)}"></div>`;
+
+      return `
+        <div class="integration-card">
+          <div class="integration-card-head">
+            <div>
+              <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+                <strong style="font-size:14px">${escapeHtml(p.name)}</strong>
+                ${sourceBadge(p)}
+              </div>
+              <div class="mono-meta" style="margin-top:3px">${escapeHtml(p.free_tier)}</div>
+            </div>
+            <div style="display:flex;gap:6px;flex-wrap:wrap">
+              <a class="btn btn-ghost btn-sm" href="${escapeHtml(p.signup_url)}" target="_blank" rel="noopener noreferrer">${p.requires_key ? "Get Free Key ↗" : "Info ↗"}</a>
+              <a class="btn btn-ghost btn-sm" href="${escapeHtml(p.docs_url)}" target="_blank" rel="noopener noreferrer">Docs ↗</a>
+            </div>
+          </div>
+
+          <p class="integration-summary">${escapeHtml(p.summary)}</p>
+          <div class="entity-row" style="margin-bottom:10px">${capsHtml}</div>
+
+          ${keyFormHtml}
+
+          <details class="setup-steps-details">
+            <summary>How to set up ${escapeHtml(p.name)} (step-by-step)</summary>
+            <ol class="setup-steps-list">${stepsHtml}</ol>
+          </details>
+        </div>`;
+    })
+    .join("");
+
+  wrap.querySelectorAll("button[data-int-save]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const pid = btn.dataset.intSave;
+      const input = wrap.querySelector(`input[data-int-input="${pid}"]`);
+      const statusEl = wrap.querySelector(`[data-int-status="${pid}"]`);
+      const val = (input?.value || "").trim();
+      if (!val) {
+        if (statusEl) statusEl.textContent = "Enter an API key first (or click Clear to remove an existing key).";
+        return;
+      }
+      try {
+        const res = await apiFetch(`/api/integrations/${pid}`, {
+          method: "PUT",
+          body: JSON.stringify({ api_key: val }),
+        });
+        await loadIntegrations();
+        if (res.unlocked_feeds > 0) {
+          await Promise.all([loadSources(), loadStats()]);
+          showBanner(`Saved ${res.integration.name} key and auto-enabled ${res.unlocked_feeds} abuse.ch feed(s)!`);
+        } else {
+          showBanner(`Saved ${res.integration.name} API key (encrypted at rest).`);
+        }
+      } catch (err) {
+        showBanner(`Failed to save key: ${err.message}`, true);
+      }
+    });
+  });
+
+  wrap.querySelectorAll("button[data-int-clear]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const pid = btn.dataset.intClear;
+      try {
+        await apiFetch(`/api/integrations/${pid}`, {
+          method: "PUT",
+          body: JSON.stringify({ api_key: "" }),
+        });
+        await loadIntegrations();
+        showBanner("Cleared stored UI key.");
+      } catch (err) {
+        showBanner(`Failed to clear key: ${err.message}`, true);
+      }
+    });
+  });
+
+  wrap.querySelectorAll("button[data-int-test]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const pid = btn.dataset.intTest;
+      const input = wrap.querySelector(`input[data-int-input="${pid}"]`);
+      const statusEl = wrap.querySelector(`[data-int-status="${pid}"]`);
+      const override = (input?.value || "").trim() || null;
+      if (statusEl) {
+        statusEl.textContent = "Testing connection...";
+        statusEl.style.color = "var(--text-muted)";
+      }
+      try {
+        const res = await apiFetch(`/api/integrations/${pid}/test`, {
+          method: "POST",
+          body: JSON.stringify({ api_key: override }),
+        });
+        if (statusEl) {
+          statusEl.textContent = `${res.ok ? "✓" : "✕"} ${res.message}${res.latency_ms ? ` (${res.latency_ms}ms)` : ""}`;
+          statusEl.style.color = res.ok ? "var(--low)" : "var(--crit)";
+        }
+      } catch (err) {
+        if (statusEl) {
+          statusEl.textContent = `✕ ${err.message}`;
+          statusEl.style.color = "var(--crit)";
+        }
+      }
+    });
+  });
+}
+
+/* ---- Multi-Client Organization Profiles & Relevance Switcher ---- */
+
+function splitCsv(raw) {
+  return String(raw || "")
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+async function loadClientProfiles() {
+  state.clientProfiles = await apiFetch("/api/profiles");
+  try {
+    const savedActive = localStorage.getItem(ACTIVE_PROFILE_KEY) || "";
+    if (savedActive && state.clientProfiles.some((p) => String(p.id) === String(savedActive))) {
+      state.activeProfileId = String(savedActive);
+    } else if (state.activeProfileId && !state.clientProfiles.some((p) => String(p.id) === String(state.activeProfileId))) {
+      state.activeProfileId = "";
+    }
+  } catch {
+    // ignore storage errors
+  }
+  renderProfileSwitcher();
+  renderProfilesTable();
+}
+
+function syncProfileBarState() {
+  const hasProfile = Boolean(state.activeProfileId);
+  const relWrap = $("relevant-only-wrap");
+  if (relWrap) relWrap.classList.toggle("hidden", !hasProfile);
+  if (!hasProfile) {
+    state.filters.relevant_only = false;
+    if ($("filter-relevant-only")) $("filter-relevant-only").checked = false;
+  }
+  const opsecEl = $("profile-opsec-hint");
+  if (opsecEl) {
+    if (hasProfile) {
+      const p = (state.clientProfiles || []).find((x) => String(x.id) === String(state.activeProfileId));
+      const tagCount = p
+        ? (p.vendors?.length || 0) + (p.products?.length || 0) + (p.sectors?.length || 0) + (p.domains?.length || 0) + (p.keywords?.length || 0)
+        : 0;
+      opsecEl.textContent = window.ASTIC_STATIC_MODE
+        ? `Browser-local profile (${tagCount} signals · never sent to git)`
+        : `Active profile (${tagCount} stack/sector signals)`;
+    } else {
+      opsecEl.textContent = window.ASTIC_STATIC_MODE
+        ? "OPSEC: Custom profiles stay in browser localStorage only"
+        : "Switch to a Client Profile to score Relevance alongside Priority";
+    }
+  }
+}
+
+function renderProfileSwitcher() {
+  const sel = $("profile-select");
+  if (!sel) return;
+  const current = String(state.activeProfileId || "");
+  sel.innerHTML = [
+    `<option value="">Global (Unfiltered)</option>`,
+    ...(state.clientProfiles || []).map(
+      (p) => `<option value="${p.id}"${String(p.id) === current ? " selected" : ""}>${escapeHtml(p.name)}</option>`
+    ),
+  ].join("");
+  sel.value = current;
+  syncProfileBarState();
+}
+
+async function openProfilesModal() {
+  $("profiles-modal").classList.remove("hidden");
+  const label = $("profiles-storage-label");
+  const desc = $("profiles-storage-desc");
+  if (label && desc) {
+    if (window.ASTIC_STATIC_MODE) {
+      label.textContent = "OPSEC Mode: Browser-Local Storage";
+      desc.textContent = "Profiles are stored only in your browser's localStorage and never uploaded or committed to GitHub. Use Export/Import JSON to move profiles between devices.";
+    } else {
+      label.textContent = "Server Database Storage";
+      desc.textContent = "Profiles are persisted in ASTIC's SQLite database and never included in static GitHub Pages exports.";
+    }
+  }
+  await loadClientProfiles();
+}
+
+function resetProfileForm() {
+  state.editingProfileId = null;
+  $("cp-id").value = "";
+  $("profile-form").reset();
+  $("profile-form-title").textContent = "Create Client / Org Profile";
+  $("btn-save-profile").textContent = "Save Profile";
+  $("btn-cancel-profile-edit").classList.add("hidden");
+}
+
+function renderProfilesTable() {
+  const wrap = $("profiles-list-wrap");
+  if (!wrap) return;
+  const list = state.clientProfiles || [];
+  if (!list.length) {
+    wrap.innerHTML = `
+      <div class="empty-state" style="padding:24px">
+        <p>No Client / Organization profiles yet. Create one on the left (e.g., your stack vendors, products, sector, and watched domains) to score cluster Relevance.</p>
+      </div>`;
+    return;
+  }
+
+  wrap.innerHTML = list
+    .map((p) => {
+      const isActive = String(state.activeProfileId) === String(p.id);
+      const pills = [
+        ...(p.vendors || []).map((v) => `<span class="pill">Stack: ${escapeHtml(v)}</span>`),
+        ...(p.products || []).map((v) => `<span class="pill pill-cve">Prod: ${escapeHtml(v)}</span>`),
+        ...(p.sectors || []).map((v) => `<span class="pill pill-mitre">Sector: ${escapeHtml(v)}</span>`),
+        ...(p.countries || []).map((v) => `<span class="pill">Geo: ${escapeHtml(v)}</span>`),
+        ...(p.domains || []).map((v) => `<span class="pill pill-actor">${escapeHtml(v)}</span>`),
+        ...(p.keywords || []).map((v) => `<span class="pill">${escapeHtml(v)}</span>`),
+      ].join("");
+      return `
+        <div class="profile-list-card${isActive ? " active-profile-card" : ""}">
+          <div class="profile-list-head">
+            <div>
+              <strong>${escapeHtml(p.name)}</strong>
+              ${isActive ? `<span class="relevance-badge" style="margin-left:6px">Active</span>` : ""}
+              ${p.description ? `<div class="muted-text" style="font-size:12px;margin-top:2px">${escapeHtml(p.description)}</div>` : ""}
+            </div>
+            <div class="row-actions">
+              <button class="btn btn-primary btn-sm" type="button" data-prof-activate="${p.id}">${isActive ? "Deactivate" : "Activate"}</button>
+              <button class="btn btn-secondary btn-sm" type="button" data-prof-edit="${p.id}">Edit</button>
+              <button class="btn btn-danger btn-sm" type="button" data-prof-del="${p.id}">Del</button>
+            </div>
+          </div>
+          ${pills ? `<div class="entity-row" style="margin-top:8px">${pills}</div>` : ""}
+        </div>`;
+    })
+    .join("");
+
+  wrap.querySelectorAll("button[data-prof-activate]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const pid = String(btn.dataset.profActivate);
+      state.activeProfileId = state.activeProfileId === pid ? "" : pid;
+      try {
+        localStorage.setItem(ACTIVE_PROFILE_KEY, state.activeProfileId);
+      } catch {
+        // ignore
+      }
+      renderProfileSwitcher();
+      renderProfilesTable();
+      await loadClusters();
+      showBanner(state.activeProfileId ? "Activated client profile relevance scoring." : "Switched back to Global (Unfiltered) view.");
+    });
+  });
+
+  wrap.querySelectorAll("button[data-prof-edit]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const pid = Number(btn.dataset.profEdit);
+      const prof = (state.clientProfiles || []).find((x) => x.id === pid);
+      if (!prof) return;
+      state.editingProfileId = pid;
+      $("cp-id").value = String(pid);
+      $("cp-name").value = prof.name || "";
+      $("cp-desc").value = prof.description || "";
+      $("cp-vendors").value = (prof.vendors || []).join(", ");
+      $("cp-products").value = (prof.products || []).join(", ");
+      $("cp-sectors").value = (prof.sectors || []).join(", ");
+      $("cp-countries").value = (prof.countries || []).join(", ");
+      $("cp-domains").value = (prof.domains || []).join(", ");
+      $("cp-keywords").value = (prof.keywords || []).join(", ");
+      $("profile-form-title").textContent = `Edit Profile: ${prof.name}`;
+      $("btn-save-profile").textContent = "Update Profile";
+      $("btn-cancel-profile-edit").classList.remove("hidden");
+    });
+  });
+
+  wrap.querySelectorAll("button[data-prof-del]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const pid = Number(btn.dataset.profDel);
+      await apiFetch(`/api/profiles/${pid}`, { method: "DELETE" });
+      if (String(state.activeProfileId) === String(pid)) {
+        state.activeProfileId = "";
+        try {
+          localStorage.setItem(ACTIVE_PROFILE_KEY, "");
+        } catch {
+          // ignore
+        }
+      }
+      resetProfileForm();
+      await loadClientProfiles();
+      await loadClusters();
+      showBanner("Deleted client profile.");
+    });
+  });
+}
+
+async function handleProfileSubmit(e) {
+  e.preventDefault();
+  const payload = {
+    name: $("cp-name").value.trim(),
+    description: $("cp-desc").value.trim(),
+    vendors: splitCsv($("cp-vendors").value),
+    products: splitCsv($("cp-products").value),
+    sectors: splitCsv($("cp-sectors").value),
+    countries: splitCsv($("cp-countries").value),
+    domains: splitCsv($("cp-domains").value),
+    keywords: splitCsv($("cp-keywords").value),
+  };
+  try {
+    let saved;
+    if (state.editingProfileId) {
+      saved = await apiFetch(`/api/profiles/${state.editingProfileId}`, {
+        method: "PUT",
+        body: JSON.stringify(payload),
+      });
+      showBanner(`Updated profile "${saved.name}".`);
+    } else {
+      saved = await apiFetch("/api/profiles", {
+        method: "POST",
+        body: JSON.stringify(payload),
+      });
+      state.activeProfileId = String(saved.id);
+      try {
+        localStorage.setItem(ACTIVE_PROFILE_KEY, state.activeProfileId);
+      } catch {
+        // ignore
+      }
+      showBanner(`Created and activated profile "${saved.name}".`);
+    }
+    resetProfileForm();
+    await loadClientProfiles();
+    await loadClusters();
+  } catch (err) {
+    showBanner(`Profile error: ${err.message}`, true);
+  }
+}
+
+function handleExportProfiles() {
+  const payload = JSON.stringify(state.clientProfiles || [], null, 2);
+  const blob = new Blob([payload], { type: "application/json;charset=utf-8" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = `astic-client-profiles-${new Date().toISOString().slice(0, 10)}.json`;
+  a.click();
+  URL.revokeObjectURL(url);
+  showBanner(`Exported ${(state.clientProfiles || []).length} client profile(s) to JSON.`);
+}
+
+async function handleImportProfiles(e) {
+  const file = e.target.files?.[0];
+  if (!file) return;
+  try {
+    const raw = await file.text();
+    const parsed = JSON.parse(raw);
+    const arr = Array.isArray(parsed) ? parsed : [parsed];
+    let imported = 0;
+    for (const item of arr) {
+      if (!item || !item.name) continue;
+      try {
+        await apiFetch("/api/profiles", {
+          method: "POST",
+          body: JSON.stringify({
+            name: String(item.name).trim(),
+            description: String(item.description || "").trim(),
+            vendors: Array.isArray(item.vendors) ? item.vendors : [],
+            products: Array.isArray(item.products) ? item.products : [],
+            sectors: Array.isArray(item.sectors) ? item.sectors : [],
+            countries: Array.isArray(item.countries) ? item.countries : [],
+            domains: Array.isArray(item.domains) ? item.domains : [],
+            keywords: Array.isArray(item.keywords) ? item.keywords : [],
+          }),
+        });
+        imported += 1;
+      } catch {
+        // skip duplicate names
+      }
+    }
+    e.target.value = "";
+    await loadClientProfiles();
+    await loadClusters();
+    showBanner(`Imported ${imported} client profile(s).`);
+  } catch (err) {
+    showBanner(`Import failed: ${err.message}`, true);
+  }
 }
 
 /* ---- CISA KEV Catalog Modal ---- */

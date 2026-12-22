@@ -3,12 +3,14 @@ from __future__ import annotations
 import json
 import logging
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime, timezone
 from typing import Any
 
 import urllib3
 
 from .config import settings
 from .database import Database, utc_now_iso
+from .integrations import get_integration_key
 from .models import CveEnrichment, ExploitMaturity
 
 logger = logging.getLogger(__name__)
@@ -17,12 +19,18 @@ CISA_KEV_URL = "https://www.cisa.gov/sites/default/files/feeds/known_exploited_v
 FIRST_EPSS_URL = "https://api.first.org/data/v1/epss"
 CVE_ORG_URL = "https://cveawg.mitre.org/api/cve/{cve_id}"
 NVD_API_URL = "https://services.nvd.nist.gov/rest/json/cves/2.0?cveId={cve_id}"
+VULNCHECK_KEV_URL = "https://api.vulncheck.com/v3/index/vulncheck-kev?cve={cve_id}"
+NUCLEI_CVES_INDEX_URL = "https://raw.githubusercontent.com/projectdiscovery/nuclei-templates/main/cves.json"
+SHODAN_INTERNETDB_URL = "https://internetdb.shodan.io/{ip}"
+GREYNOISE_COMMUNITY_URL = "https://api.greynoise.io/v3/community/{ip}"
+OTX_INDICATOR_URL = "https://otx.alienvault.com/api/v1/indicators/{section}/{value}/general"
 
 POC_URL_HINTS = (
     "exploit-db.com",
     "packetstormsecurity",
     "metasploit",
     "nuclei-templates",
+    "poc-in-github",
     "/poc",
     "poc-",
     "-poc",
@@ -42,19 +50,35 @@ def _http_pool() -> urllib3.PoolManager:
 def compute_exploit_maturity(
     *,
     in_kev: bool = False,
+    in_vulncheck_kev: bool = False,
+    ssvc_exploitation: str | None = None,
     epss_score: float | None = None,
     poc_references: list[str] | None = None,
+    has_nuclei_template: bool = False,
+    vulncheck_xdb_count: int = 0,
     article_signals: list[str] | None = None,
     has_cvss: bool = False,
 ) -> ExploitMaturity:
     signals = set(article_signals or [])
     pocs = poc_references or []
+    ssvc_low = (ssvc_exploitation or "").strip().lower()
 
-    if in_kev:
+    if in_kev or in_vulncheck_kev:
         return "weaponized_kev"
-    if "active_exploitation" in signals or (epss_score is not None and epss_score >= 0.70):
+    if (
+        "active_exploitation" in signals
+        or ssvc_low == "active"
+        or (epss_score is not None and epss_score >= 0.70)
+    ):
         return "active_exploitation"
-    if pocs or "poc_available" in signals or (epss_score is not None and epss_score >= 0.25):
+    if (
+        pocs
+        or has_nuclei_template
+        or vulncheck_xdb_count > 0
+        or ssvc_low == "poc"
+        or "poc_available" in signals
+        or (epss_score is not None and epss_score >= 0.25)
+    ):
         return "poc_available"
     if has_cvss or epss_score is not None:
         return "unproven"
@@ -73,6 +97,19 @@ def severity_from_cvss(score: float | None) -> str | None:
     if score > 0:
         return "LOW"
     return "NONE"
+
+
+def _human_product_from_cpe(cpe: str) -> str | None:
+    parts = cpe.split(":")
+    if len(parts) < 5 or not cpe.startswith("cpe:2.3:"):
+        return None
+    vendor = parts[3].replace("_", " ").strip()
+    product = parts[4].replace("_", " ").strip()
+    if not product or product in ("*", "-"):
+        return None
+    if vendor and vendor not in ("*", "-") and vendor.lower() not in product.lower():
+        return f"{vendor} {product}"
+    return product
 
 
 def fetch_cisa_kev_catalog(http: urllib3.PoolManager | None = None) -> dict[str, dict[str, Any]]:
@@ -125,18 +162,114 @@ def fetch_epss_batch(
     return results
 
 
+def fetch_nuclei_cve_index(
+    db: Database | None = None,
+    http: urllib3.PoolManager | None = None,
+    *,
+    cache_ttl_seconds: int = 43200,
+) -> dict[str, str]:
+    """Fetch keyless ProjectDiscovery Nuclei CVE template index (CVE-ID -> GitHub template URL)."""
+    if db is not None:
+        last_sync = db.get_meta("nuclei_cve_index_sync_at")
+        cached = db.get_meta("nuclei_cve_index_json")
+        if last_sync and cached:
+            try:
+                last_dt = datetime.fromisoformat(last_sync.replace("Z", "+00:00"))
+                if (datetime.now(timezone.utc) - last_dt).total_seconds() < cache_ttl_seconds:
+                    parsed = json.loads(cached)
+                    if isinstance(parsed, dict):
+                        return parsed
+            except Exception:
+                pass
+
+    pool = http or _http_pool()
+    mapping: dict[str, str] = {}
+    try:
+        resp = pool.request("GET", NUCLEI_CVES_INDEX_URL)
+        if resp.status != 200:
+            return {}
+        raw = resp.data.decode("utf-8", errors="replace").strip()
+        if not raw:
+            return {}
+        # Nuclei cves.json is newline-delimited JSON (NDJSON) or a JSON array
+        if raw.startswith("["):
+            items = json.loads(raw)
+        else:
+            items = []
+            for line in raw.splitlines():
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    items.append(json.loads(line))
+                except Exception:
+                    continue
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            cid = str(item.get("ID") or item.get("id") or "").upper().strip()
+            fpath = str(item.get("file_path") or item.get("path") or "").strip().lstrip("/")
+            if cid.startswith("CVE-") and fpath:
+                mapping[cid] = f"https://github.com/projectdiscovery/nuclei-templates/blob/main/{fpath}"
+        if db is not None and mapping:
+            db.set_meta("nuclei_cve_index_json", json.dumps(mapping))
+            db.set_meta("nuclei_cve_index_sync_at", utc_now_iso())
+    except Exception as exc:
+        logger.debug("Nuclei CVE index fetch unavailable: %s", exc)
+    return mapping
+
+
+def _parse_ssvc_from_adps(adps: list[Any]) -> tuple[str | None, str | None, str | None]:
+    """Extract CISA SSVC (Exploitation, Automatable, Technical Impact) from CVE.org ADP containers."""
+    exploitation: str | None = None
+    automatable: str | None = None
+    tech_impact: str | None = None
+    for adp in adps:
+        if not isinstance(adp, dict):
+            continue
+        for metric in adp.get("metrics") or []:
+            if not isinstance(metric, dict):
+                continue
+            other = metric.get("other")
+            if not isinstance(other, dict):
+                continue
+            if str(other.get("type") or "").lower() != "ssvc":
+                continue
+            content = other.get("content") or {}
+            options = content.get("options") if isinstance(content, dict) else []
+            if not isinstance(options, list):
+                continue
+            for opt in options:
+                if not isinstance(opt, dict):
+                    continue
+                for k, v in opt.items():
+                    kl = str(k).strip().lower()
+                    vs = str(v).strip().lower()
+                    if not vs:
+                        continue
+                    if kl == "exploitation":
+                        exploitation = vs
+                    elif kl == "automatable":
+                        automatable = vs
+                    elif kl in ("technical impact", "technical_impact"):
+                        tech_impact = vs
+    return exploitation, automatable, tech_impact
+
+
 def _parse_cve_org_record(cve_id: str, data: dict[str, Any]) -> dict[str, Any]:
     containers = data.get("containers", {})
     cna = containers.get("cna", {})
     adps = containers.get("adp", []) or []
 
-    # Collect metrics from CNA and ADP (CISA ADP often adds CVSS when CNA omits it)
+    # Collect metrics from CNA and ADP (CISA ADP often adds CVSS + SSVC when CNA omits them)
     metrics_list: list[dict[str, Any]] = []
     if isinstance(cna.get("metrics"), list):
         metrics_list.extend(cna["metrics"])
     for adp in adps:
         if isinstance(adp, dict) and isinstance(adp.get("metrics"), list):
             metrics_list.extend(adp["metrics"])
+
+    ssvc_exploitation, ssvc_automatable, ssvc_technical_impact = _parse_ssvc_from_adps(adps)
 
     cvss_score: float | None = None
     cvss_version: str | None = None
@@ -173,11 +306,38 @@ def _parse_cve_org_record(cve_id: str, data: dict[str, Any]) -> dict[str, Any]:
 
     # CWE IDs
     cwe_ids: list[str] = []
-    for pt in cna.get("problemTypes", []) or []:
-        for d in pt.get("descriptions", []) or []:
-            cwe_id = d.get("cweId")
-            if cwe_id and cwe_id not in cwe_ids:
-                cwe_ids.append(str(cwe_id))
+    for container in [cna, *adps]:
+        if not isinstance(container, dict):
+            continue
+        for pt in container.get("problemTypes", []) or []:
+            for d in pt.get("descriptions", []) or []:
+                cwe_id = d.get("cweId")
+                if cwe_id and str(cwe_id) not in cwe_ids:
+                    cwe_ids.append(str(cwe_id))
+
+    # Affected products & CPEs from CNA + ADP
+    cpes: list[str] = []
+    affected_products: list[str] = []
+    for container in [cna, *adps]:
+        if not isinstance(container, dict):
+            continue
+        for aff in container.get("affected", []) or []:
+            if not isinstance(aff, dict):
+                continue
+            ven = str(aff.get("vendor") or "").strip()
+            prod = str(aff.get("product") or "").strip()
+            if prod and prod.lower() not in ("n/a", "unknown", "unspecified"):
+                label = (
+                    f"{ven} {prod}".strip()
+                    if ven and ven.lower() not in ("n/a", "unknown", "unspecified") and ven.lower() not in prod.lower()
+                    else prod
+                )
+                if label not in affected_products:
+                    affected_products.append(label)
+            for raw_cpe in aff.get("cpes", []) or []:
+                cpe_s = str(raw_cpe or "").strip()
+                if cpe_s and cpe_s not in cpes:
+                    cpes.append(cpe_s)
 
     # PoC / Exploit references
     poc_refs: list[str] = []
@@ -195,14 +355,7 @@ def _parse_cve_org_record(cve_id: str, data: dict[str, Any]) -> dict[str, Any]:
                 poc_refs.append(url)
 
     # Official CNA title (e.g. "Windows HTTP.sys Remote Code Execution Vulnerability")
-    vuln_name = str(cna.get("title") or "").strip() or None
-    if not vuln_name:
-        affected = cna.get("affected") or []
-        if isinstance(affected, list) and affected and isinstance(affected[0], dict):
-            ven = str(affected[0].get("vendor") or "").strip()
-            prod = str(affected[0].get("product") or "").strip()
-            if prod and prod.lower() not in ("n/a", "unknown"):
-                vuln_name = f"{ven} {prod}".strip() if ven and ven.lower() not in prod.lower() and ven.lower() != "n/a" else prod
+    vuln_name = str(cna.get("title") or "").strip() or (affected_products[0] if affected_products else None)
 
     return {
         "cve_id": cve_id,
@@ -215,51 +368,177 @@ def _parse_cve_org_record(cve_id: str, data: dict[str, Any]) -> dict[str, Any]:
         "description": description,
         "cwe_ids": cwe_ids[:5],
         "poc_references": poc_refs[:5],
+        "ssvc_exploitation": ssvc_exploitation,
+        "ssvc_automatable": ssvc_automatable,
+        "ssvc_technical_impact": ssvc_technical_impact,
+        "cpes": cpes[:12],
+        "affected_products": affected_products[:10],
     }
 
 
-def fetch_cve_metadata(cve_id: str, http: urllib3.PoolManager | None = None) -> dict[str, Any] | None:
-    """Fetch CVE CVSS/CWE/description from CVE.org (no API key), falling back to NVD if configured."""
+def _parse_nvd_cve_record(cve_id: str, payload: dict[str, Any]) -> dict[str, Any] | None:
+    vulns = payload.get("vulnerabilities", [])
+    if not vulns:
+        return None
+    cve_obj = vulns[0].get("cve", {})
+    metrics = cve_obj.get("metrics", {})
+    cvss_score: float | None = None
+    cvss_version: str | None = None
+    cvss_severity: str | None = None
+    cvss_vector: str | None = None
+    attack_vector: str | None = None
+
+    for key, ver in (("cvssMetricV40", "4.0"), ("cvssMetricV31", "3.1"), ("cvssMetricV30", "3.0")):
+        if metrics.get(key):
+            cvss_data = metrics[key][0].get("cvssData", {})
+            score = cvss_data.get("baseScore")
+            if score is not None:
+                cvss_score = float(score)
+                cvss_version = str(cvss_data.get("version") or ver)
+                cvss_severity = str(cvss_data.get("baseSeverity") or severity_from_cvss(score) or "").upper()
+                cvss_vector = cvss_data.get("vectorString")
+                attack_vector = cvss_data.get("attackVector")
+                break
+
+    cpes: list[str] = []
+    affected_products: list[str] = []
+    for cfg in cve_obj.get("configurations", []) or []:
+        for node in cfg.get("nodes", []) or []:
+            for cm in node.get("cpeMatch", []) or []:
+                crit = str(cm.get("criteria") or "").strip()
+                if crit and crit not in cpes:
+                    cpes.append(crit)
+                    prod = _human_product_from_cpe(crit)
+                    if prod and prod not in affected_products:
+                        affected_products.append(prod)
+                if len(cpes) >= 12:
+                    break
+
+    cwe_ids: list[str] = []
+    for wk in cve_obj.get("weaknesses", []) or []:
+        for d in wk.get("description", []) or []:
+            val = str(d.get("value") or "")
+            if val.startswith("CWE-") and val not in cwe_ids:
+                cwe_ids.append(val)
+
+    poc_refs: list[str] = []
+    for ref in cve_obj.get("references", []) or []:
+        url = str(ref.get("url") or "")
+        tags = [str(t).lower() for t in (ref.get("tags") or [])]
+        if "exploit" in tags or any(h in url.lower() for h in POC_URL_HINTS):
+            if url and url not in poc_refs:
+                poc_refs.append(url)
+
+    desc = next(
+        (d.get("value") for d in cve_obj.get("descriptions", []) if d.get("lang") == "en"),
+        None,
+    )
+    return {
+        "cve_id": cve_id,
+        "cvss_score": cvss_score,
+        "cvss_version": cvss_version,
+        "cvss_severity": cvss_severity,
+        "cvss_vector": cvss_vector,
+        "attack_vector": attack_vector,
+        "description": desc,
+        "cwe_ids": cwe_ids[:5],
+        "poc_references": poc_refs[:5],
+        "cpes": cpes[:12],
+        "affected_products": affected_products[:10],
+    }
+
+
+def fetch_cve_metadata(
+    cve_id: str,
+    http: urllib3.PoolManager | None = None,
+    *,
+    nvd_api_key: str | None = None,
+) -> dict[str, Any] | None:
+    """Fetch CVE CVSS/CWE/SSVC/CPEs from CVE.org (keyless), enriched with NIST NVD API v2 when key is set."""
     pool = http or _http_pool()
+    meta: dict[str, Any] | None = None
     try:
         resp = pool.request("GET", CVE_ORG_URL.format(cve_id=cve_id))
         if resp.status == 200:
             data = json.loads(resp.data.decode("utf-8", errors="replace"))
-            return _parse_cve_org_record(cve_id, data)
+            meta = _parse_cve_org_record(cve_id, data)
     except Exception as exc:
         logger.debug("CVE.org lookup failed for %s: %s", cve_id, exc)
 
-    if settings.nvd_api_key:
+    effective_nvd_key = nvd_api_key or settings.nvd_api_key
+    need_nvd = effective_nvd_key and (
+        meta is None or meta.get("cvss_score") is None or not meta.get("cpes")
+    )
+    if need_nvd:
         try:
-            headers = {"apiKey": settings.nvd_api_key}
+            headers = {"apiKey": str(effective_nvd_key)}
             resp = pool.request("GET", NVD_API_URL.format(cve_id=cve_id), headers=headers)
             if resp.status == 200:
                 payload = json.loads(resp.data.decode("utf-8", errors="replace"))
-                vulns = payload.get("vulnerabilities", [])
-                if vulns:
-                    cve_obj = vulns[0].get("cve", {})
-                    metrics = cve_obj.get("metrics", {})
-                    for key, ver in (("cvssMetricV40", "4.0"), ("cvssMetricV31", "3.1"), ("cvssMetricV30", "3.0")):
-                        if metrics.get(key):
-                            cvss_data = metrics[key][0].get("cvssData", {})
-                            score = cvss_data.get("baseScore")
-                            return {
-                                "cve_id": cve_id,
-                                "cvss_score": float(score) if score is not None else None,
-                                "cvss_version": str(cvss_data.get("version") or ver),
-                                "cvss_severity": str(cvss_data.get("baseSeverity") or severity_from_cvss(score) or "").upper(),
-                                "cvss_vector": cvss_data.get("vectorString"),
-                                "attack_vector": cvss_data.get("attackVector"),
-                                "description": next(
-                                    (d.get("value") for d in cve_obj.get("descriptions", []) if d.get("lang") == "en"),
-                                    None,
-                                ),
-                                "cwe_ids": [],
-                                "poc_references": [],
-                            }
+                nvd_meta = _parse_nvd_cve_record(cve_id, payload)
+                if nvd_meta:
+                    if meta is None:
+                        meta = nvd_meta
+                    else:
+                        if meta.get("cvss_score") is None and nvd_meta.get("cvss_score") is not None:
+                            for k in ("cvss_score", "cvss_version", "cvss_severity", "cvss_vector", "attack_vector"):
+                                meta[k] = nvd_meta.get(k)
+                        if not meta.get("description") and nvd_meta.get("description"):
+                            meta["description"] = nvd_meta["description"]
+                        meta["cpes"] = list(dict.fromkeys([*(meta.get("cpes") or []), *(nvd_meta.get("cpes") or [])]))[:12]
+                        meta["affected_products"] = list(
+                            dict.fromkeys([*(meta.get("affected_products") or []), *(nvd_meta.get("affected_products") or [])])
+                        )[:10]
+                        meta["cwe_ids"] = list(dict.fromkeys([*(meta.get("cwe_ids") or []), *(nvd_meta.get("cwe_ids") or [])]))[:5]
+                        meta["poc_references"] = list(
+                            dict.fromkeys([*(meta.get("poc_references") or []), *(nvd_meta.get("poc_references") or [])])
+                        )[:6]
         except Exception as exc:
             logger.debug("NVD lookup failed for %s: %s", cve_id, exc)
-    return None
+    return meta
+
+
+def fetch_vulncheck_kev_record(
+    cve_id: str,
+    api_key: str,
+    http: urllib3.PoolManager | None = None,
+) -> dict[str, Any] | None:
+    """Query VulnCheck Community KEV index for a single CVE."""
+    pool = http or _http_pool()
+    try:
+        resp = pool.request(
+            "GET",
+            VULNCHECK_KEV_URL.format(cve_id=cve_id),
+            headers={"Authorization": f"Bearer {api_key}", "Accept": "application/json"},
+        )
+        if resp.status != 200:
+            return None
+        payload = json.loads(resp.data.decode("utf-8", errors="replace"))
+        rows = payload.get("data", []) if isinstance(payload, dict) else []
+        if not rows:
+            return None
+        rec = rows[0] if isinstance(rows[0], dict) else {}
+        xdb = rec.get("vulncheck_xdb") or []
+        poc_urls: list[str] = []
+        for entry in xdb:
+            if isinstance(entry, dict) and entry.get("clone_ssh_url"):
+                u = str(entry["clone_ssh_url"])
+                if u.startswith("http"):
+                    poc_urls.append(u)
+            elif isinstance(entry, dict) and entry.get("url"):
+                poc_urls.append(str(entry["url"]))
+        for rep in rec.get("vulncheck_reported_exploitation") or []:
+            if isinstance(rep, dict) and rep.get("url"):
+                poc_urls.append(str(rep["url"]))
+        return {
+            "in_vulncheck_kev": True,
+            "vulncheck_xdb_count": len(xdb) if isinstance(xdb, list) else 0,
+            "poc_references": list(dict.fromkeys(poc_urls))[:5],
+            "ransomware_use": rec.get("knownRansomwareCampaignUse"),
+        }
+    except Exception as exc:
+        logger.debug("VulnCheck KEV lookup failed for %s: %s", cve_id, exc)
+        return None
 
 
 def enrich_cves(
@@ -270,7 +549,7 @@ def enrich_cves(
     signals_by_cve: dict[str, list[str]] | None = None,
     max_live_lookups: int = 35,
 ) -> int:
-    """Enrich extracted CVEs with CISA KEV, FIRST EPSS, CVE.org CVSS, and exploit maturity."""
+    """Enrich CVEs with CISA KEV, SSVC, FIRST EPSS, CVE.org, optional NVD CPEs, VulnCheck KEV, and Nuclei map."""
     unique_cves = sorted({c.upper() for c in cve_ids if c})
     if not unique_cves:
         return 0
@@ -278,19 +557,30 @@ def enrich_cves(
     existing_map = db.get_cves_map(unique_cves)
     http = _http_pool()
 
+    nvd_key = get_integration_key(db, "nvd")
+    vulncheck_key = get_integration_key(db, "vulncheck")
+
     kev_map = kev_catalog if kev_catalog is not None else fetch_cisa_kev_catalog(http)
     epss_map = fetch_epss_batch(unique_cves, http)
+    nuclei_map = fetch_nuclei_cve_index(db, http)
 
-    # Fetch CVE.org metadata for CVEs missing CVSS scores or official vulnerability titles (capped per run for speed)
+    # Fetch CVE.org (+ optional NVD CPEs) for CVEs missing CVSS, title, SSVC, or CPEs
     need_cvss = [
-        cid for cid in unique_cves
-        if cid not in existing_map or existing_map[cid].cvss_score is None or not existing_map[cid].vuln_name
+        cid
+        for cid in unique_cves
+        if cid not in existing_map
+        or existing_map[cid].cvss_score is None
+        or not existing_map[cid].vuln_name
+        or (nvd_key and not existing_map[cid].cpes)
     ][:max_live_lookups]
 
     cve_meta_map: dict[str, dict[str, Any]] = {}
     if need_cvss:
         with ThreadPoolExecutor(max_workers=min(6, len(need_cvss))) as executor:
-            futs = {executor.submit(fetch_cve_metadata, cid, http): cid for cid in need_cvss}
+            futs = {
+                executor.submit(fetch_cve_metadata, cid, http, nvd_api_key=nvd_key): cid
+                for cid in need_cvss
+            }
             for fut in as_completed(futs):
                 cid = futs[fut]
                 try:
@@ -300,25 +590,70 @@ def enrich_cves(
                 except Exception:
                     continue
 
+    # Optional VulnCheck Community KEV lookup (when user configured a free VulnCheck key)
+    vc_map: dict[str, dict[str, Any]] = {}
+    if vulncheck_key:
+        need_vc = [
+            cid
+            for cid in unique_cves
+            if cid not in existing_map or not existing_map[cid].in_vulncheck_kev
+        ][: min(20, max_live_lookups)]
+        if need_vc:
+            with ThreadPoolExecutor(max_workers=min(4, len(need_vc))) as executor:
+                futs = {
+                    executor.submit(fetch_vulncheck_kev_record, cid, vulncheck_key, http): cid
+                    for cid in need_vc
+                }
+                for fut in as_completed(futs):
+                    cid = futs[fut]
+                    try:
+                        rec = fut.result()
+                        if rec:
+                            vc_map[cid] = rec
+                    except Exception:
+                        continue
+
     enriched_count = 0
     now = utc_now_iso()
     for cid in unique_cves:
         prev = existing_map.get(cid)
         meta = cve_meta_map.get(cid, {})
         kev = kev_map.get(cid)
+        vc = vc_map.get(cid, {})
         epss_tuple = epss_map.get(cid)
+        nuclei_url = nuclei_map.get(cid) or (prev.nuclei_template_url if prev else None)
+        has_nuclei = bool(nuclei_url) or (prev.has_nuclei_template if prev else False)
 
         in_kev = bool(kev) or (prev.in_kev if prev else False)
+        in_vc_kev = bool(vc.get("in_vulncheck_kev")) or (prev.in_vulncheck_kev if prev else False)
+        vc_xdb_count = max(int(vc.get("vulncheck_xdb_count") or 0), prev.vulncheck_xdb_count if prev else 0)
         cvss_score = meta.get("cvss_score") if meta.get("cvss_score") is not None else (prev.cvss_score if prev else None)
         epss_score = epss_tuple[0] if epss_tuple else (prev.epss_score if prev else None)
         epss_pct = epss_tuple[1] if epss_tuple else (prev.epss_percentile if prev else None)
-        poc_refs = meta.get("poc_references") or (prev.poc_references if prev else [])
+        poc_refs = list(
+            dict.fromkeys(
+                [
+                    *(meta.get("poc_references") or []),
+                    *(vc.get("poc_references") or []),
+                    *(prev.poc_references if prev else []),
+                ]
+            )
+        )[:8]
+        ssvc_exp = meta.get("ssvc_exploitation") or (prev.ssvc_exploitation if prev else None)
+        ssvc_auto = meta.get("ssvc_automatable") or (prev.ssvc_automatable if prev else None)
+        ssvc_imp = meta.get("ssvc_technical_impact") or (prev.ssvc_technical_impact if prev else None)
+        cpes = meta.get("cpes") or (prev.cpes if prev else [])
+        affected_products = meta.get("affected_products") or (prev.affected_products if prev else [])
         article_signals = (signals_by_cve or {}).get(cid, [])
 
         maturity = compute_exploit_maturity(
             in_kev=in_kev,
+            in_vulncheck_kev=in_vc_kev,
+            ssvc_exploitation=ssvc_exp,
             epss_score=epss_score,
             poc_references=poc_refs,
+            has_nuclei_template=has_nuclei,
+            vulncheck_xdb_count=vc_xdb_count,
             article_signals=article_signals,
             has_cvss=cvss_score is not None,
         )
@@ -330,6 +665,8 @@ def enrich_cves(
             if kev_prod and kev_prod.lower() not in kev_vuln_name.lower():
                 prefix = f"{kev_vendor} {kev_prod}".strip() if kev_vendor and kev_vendor.lower() not in kev_prod.lower() else kev_prod
                 kev_vuln_name = f"{prefix} — {kev_vuln_name}"
+            if kev_prod and kev_prod not in affected_products:
+                affected_products = [f"{kev_vendor} {kev_prod}".strip() if kev_vendor else kev_prod, *affected_products][:10]
 
         record = CveEnrichment(
             cve_id=cid,
@@ -343,6 +680,7 @@ def enrich_cves(
             kev_date_added=(kev.get("dateAdded") if kev else None) or (prev.kev_date_added if prev else None),
             kev_due_date=(kev.get("dueDate") if kev else None) or (prev.kev_due_date if prev else None),
             kev_ransomware_use=(kev.get("knownRansomwareCampaignUse") if kev else None)
+            or vc.get("ransomware_use")
             or (prev.kev_ransomware_use if prev else None),
             exploit_maturity=maturity,
             cwe_ids=meta.get("cwe_ids") or (prev.cwe_ids if prev else []),
@@ -352,9 +690,194 @@ def enrich_cves(
             or (kev.get("shortDescription") if kev else None)
             or (prev.description if prev else None),
             poc_references=poc_refs,
+            ssvc_exploitation=ssvc_exp,
+            ssvc_automatable=ssvc_auto,
+            ssvc_technical_impact=ssvc_imp,
+            in_vulncheck_kev=in_vc_kev,
+            vulncheck_xdb_count=vc_xdb_count,
+            has_nuclei_template=has_nuclei,
+            nuclei_template_url=nuclei_url,
+            cpes=cpes,
+            affected_products=affected_products,
             updated_at=now,
         )
         db.upsert_cve(record)
         enriched_count += 1
 
     return enriched_count
+
+
+# ---- Passive IOC Context Enrichment (Shodan InternetDB, GreyNoise Community, AlienVault OTX) ----
+
+
+def fetch_shodan_internetdb(ip: str, http: urllib3.PoolManager | None = None) -> dict[str, Any] | None:
+    """Keyless Shodan InternetDB lookup for open ports, hostnames, CPEs, and known host CVEs."""
+    pool = http or _http_pool()
+    try:
+        resp = pool.request("GET", SHODAN_INTERNETDB_URL.format(ip=ip))
+        if resp.status != 200:
+            return None
+        data = json.loads(resp.data.decode("utf-8", errors="replace"))
+        if not isinstance(data, dict):
+            return None
+        return {
+            "ports": (data.get("ports") or [])[:12],
+            "hostnames": (data.get("hostnames") or [])[:5],
+            "cpes": (data.get("cpes") or [])[:6],
+            "vulns": (data.get("vulns") or [])[:8],
+            "tags": (data.get("tags") or [])[:6],
+            "checked_at": utc_now_iso(),
+        }
+    except Exception as exc:
+        logger.debug("Shodan InternetDB lookup failed for %s: %s", ip, exc)
+        return None
+
+
+def fetch_greynoise_community(
+    ip: str,
+    api_key: str,
+    http: urllib3.PoolManager | None = None,
+) -> dict[str, Any] | None:
+    """GreyNoise Community API lookup separating RIOT benign services & noise scanners from targeted attacks."""
+    pool = http or _http_pool()
+    try:
+        resp = pool.request(
+            "GET",
+            GREYNOISE_COMMUNITY_URL.format(ip=ip),
+            headers={"key": api_key, "Accept": "application/json"},
+        )
+        if resp.status not in (200, 404):
+            return None
+        data = json.loads(resp.data.decode("utf-8", errors="replace"))
+        if not isinstance(data, dict):
+            return None
+        return {
+            "noise": bool(data.get("noise")),
+            "riot": bool(data.get("riot")),
+            "classification": data.get("classification") or "unknown",
+            "name": data.get("name"),
+            "link": data.get("link") or f"https://viz.greynoise.io/ip/{ip}",
+            "last_seen": data.get("last_seen"),
+            "checked_at": utc_now_iso(),
+        }
+    except Exception as exc:
+        logger.debug("GreyNoise lookup failed for %s: %s", ip, exc)
+        return None
+
+
+def fetch_otx_indicator(
+    ioc_type: str,
+    value: str,
+    api_key: str,
+    http: urllib3.PoolManager | None = None,
+) -> dict[str, Any] | None:
+    """AlienVault OTX DirectConnect lookup for pulse sightings and community threat tags."""
+    section_map = {
+        "ip": "IPv4",
+        "domain": "domain",
+        "sha256": "file",
+        "sha1": "file",
+        "md5": "file",
+    }
+    section = section_map.get(ioc_type)
+    if not section:
+        return None
+    pool = http or _http_pool()
+    try:
+        resp = pool.request(
+            "GET",
+            OTX_INDICATOR_URL.format(section=section, value=value),
+            headers={"X-OTX-API-KEY": api_key, "Accept": "application/json"},
+        )
+        if resp.status != 200:
+            return None
+        data = json.loads(resp.data.decode("utf-8", errors="replace"))
+        if not isinstance(data, dict):
+            return None
+        pulse_info = data.get("pulse_info") or {}
+        pulses = pulse_info.get("pulses") or []
+        tags: list[str] = []
+        for p in pulses[:8]:
+            if isinstance(p, dict):
+                for t in p.get("tags") or []:
+                    ts = str(t).strip()
+                    if ts and ts not in tags:
+                        tags.append(ts)
+        return {
+            "pulse_count": int(pulse_info.get("count") or len(pulses)),
+            "tags": tags[:8],
+            "country": data.get("country_code") or data.get("country_name"),
+            "asn": data.get("asn"),
+            "checked_at": utc_now_iso(),
+        }
+    except Exception as exc:
+        logger.debug("OTX lookup failed for %s %s: %s", ioc_type, value, exc)
+        return None
+
+
+def enrich_iocs(
+    db: Database,
+    *,
+    http: urllib3.PoolManager | None = None,
+    max_lookups: int = 15,
+    max_greynoise_lookups: int = 5,
+) -> int:
+    """Enrich active IOCs with keyless Shodan InternetDB plus optional GreyNoise & AlienVault OTX."""
+    iocs = db.list_iocs(include_expired=False, limit=120)
+    if not iocs:
+        return 0
+
+    pool = http or _http_pool()
+    gn_key = get_integration_key(db, "greynoise")
+    otx_key = get_integration_key(db, "otx")
+    now_dt = datetime.now(timezone.utc)
+
+    def _stale(block: Any) -> bool:
+        if not isinstance(block, dict) or not block.get("checked_at"):
+            return True
+        try:
+            ts = datetime.fromisoformat(str(block["checked_at"]).replace("Z", "+00:00"))
+            return (now_dt - ts).total_seconds() >= 86400
+        except Exception:
+            return True
+
+    enriched = 0
+    gn_used = 0
+    for ioc in iocs:
+        if enriched >= max_lookups:
+            break
+        curr = ioc.enrichment or {}
+        updates: dict[str, Any] = {}
+        new_tags: list[str] = []
+
+        if ioc.ioc_type == "ip":
+            if _stale(curr.get("shodan")):
+                shodan_res = fetch_shodan_internetdb(ioc.value, pool)
+                if shodan_res:
+                    updates["shodan"] = shodan_res
+                    if shodan_res.get("vulns"):
+                        new_tags.append("shodan-vulns")
+            if gn_key and gn_used < max_greynoise_lookups and _stale(curr.get("greynoise")):
+                gn_res = fetch_greynoise_community(ioc.value, gn_key, pool)
+                if gn_res:
+                    gn_used += 1
+                    updates["greynoise"] = gn_res
+                    if gn_res.get("riot"):
+                        new_tags.append("greynoise-riot")
+                    elif gn_res.get("noise"):
+                        new_tags.append("greynoise-noise")
+                    if gn_res.get("classification") == "malicious":
+                        new_tags.append("greynoise-malicious")
+
+        if otx_key and ioc.ioc_type in ("ip", "domain", "sha256", "sha1", "md5") and _stale(curr.get("otx")):
+            otx_res = fetch_otx_indicator(ioc.ioc_type, ioc.value, otx_key, pool)
+            if otx_res:
+                updates["otx"] = otx_res
+                if (otx_res.get("pulse_count") or 0) > 0:
+                    new_tags.append("otx-pulses")
+
+        if updates:
+            db.update_ioc_enrichment(ioc.id, updates, add_tags=new_tags or None)
+            enriched += 1
+
+    return enriched

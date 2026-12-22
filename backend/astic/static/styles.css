@@ -2307,3 +2307,217 @@ body {
     gap: 6px;
   }
 }
+
+/* ---- Multi-Client Profile Switcher, Relevance & Enrichment Badges ---- */
+
+.profile-switcher-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 9px 12px;
+  margin-bottom: 12px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+}
+
+.profile-switcher-left,
+.profile-switcher-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.profile-switcher-left select {
+  min-width: 190px;
+  max-width: 280px;
+}
+
+.relevance-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin: 4px 0 6px;
+}
+
+.relevance-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 700;
+  font-family: var(--font-mono);
+  background: color-mix(in srgb, var(--accent) 18%, transparent);
+  color: var(--accent-text);
+  border: 1px solid color-mix(in srgb, var(--accent) 55%, transparent);
+}
+
+.pill-relevance {
+  background: color-mix(in srgb, var(--accent) 12%, var(--bg-elevated));
+  border-color: color-mix(in srgb, var(--accent) 35%, var(--border));
+  color: var(--accent-text);
+}
+
+.drawer-relevance-box {
+  margin: 10px 0 12px;
+  padding: 10px 12px;
+  border-radius: var(--radius-md);
+  background: color-mix(in srgb, var(--accent) 9%, var(--bg-elevated));
+  border: 1px solid color-mix(in srgb, var(--accent) 38%, var(--border));
+}
+
+.vckev-pill,
+.ssvc-pill,
+.nuclei-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 700;
+  font-family: var(--font-mono);
+  letter-spacing: 0.03em;
+}
+
+.vckev-pill {
+  background: color-mix(in srgb, var(--crit) 18%, transparent);
+  color: var(--crit);
+  border: 1px solid color-mix(in srgb, var(--crit) 55%, transparent);
+}
+
+.ssvc-pill {
+  background: color-mix(in srgb, var(--high) 18%, transparent);
+  color: var(--high);
+  border: 1px solid color-mix(in srgb, var(--high) 55%, transparent);
+}
+
+.nuclei-pill {
+  background: color-mix(in srgb, var(--low) 16%, transparent);
+  color: var(--low);
+  border: 1px solid color-mix(in srgb, var(--low) 45%, transparent);
+}
+
+.nuclei-link {
+  color: var(--low);
+  font-weight: 600;
+}
+
+.pill-riot {
+  background: color-mix(in srgb, var(--low) 15%, var(--bg-elevated));
+  color: var(--low);
+  border-color: color-mix(in srgb, var(--low) 45%, var(--border));
+}
+
+/* ---- Self-Service Integrations & API Keys Modal ---- */
+
+.integrations-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(360px, 1fr));
+  gap: 14px;
+}
+
+.integration-card {
+  display: flex;
+  flex-direction: column;
+  padding: 14px;
+  border-radius: var(--radius-md);
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
+}
+
+.integration-card-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 8px;
+}
+
+.integration-summary {
+  margin: 0 0 10px;
+  font-size: 12.5px;
+  color: var(--text-secondary);
+  line-height: 1.45;
+}
+
+.integration-key-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.integration-key-input {
+  flex: 1 1 200px;
+  min-width: 0;
+  font-family: var(--font-mono);
+  font-size: 12px;
+}
+
+.setup-steps-details {
+  margin-top: 10px;
+  padding-top: 8px;
+  border-top: 1px dashed var(--border);
+  font-size: 12px;
+}
+
+.setup-steps-details summary {
+  cursor: pointer;
+  font-weight: 600;
+  color: var(--accent-text);
+  user-select: none;
+}
+
+.setup-steps-list {
+  margin: 8px 0 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  color: var(--text-secondary);
+  line-height: 1.45;
+}
+
+/* ---- Multi-Client Profiles Modal ---- */
+
+.profile-list-card {
+  padding: 12px;
+  border-radius: var(--radius-md);
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
+  margin-bottom: 10px;
+}
+
+.profile-list-card.active-profile-card {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent) 45%, transparent);
+}
+
+.profile-list-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+@media (max-width: 720px) {
+  .integrations-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .profile-switcher-left {
+    width: 100%;
+  }
+
+  .profile-switcher-left select {
+    flex: 1 1 160px;
+    max-width: 100%;
+  }
+}
+

@@ -343,7 +343,211 @@ def parse_cisa_kev_json(
     return str(payload.get("title") or "CISA Known Exploited Vulnerabilities"), entries, kev_map
 
 
-def _resolve_abusech_auth_key() -> str | None:
+def parse_k8s_cve_json(
+    json_bytes: bytes,
+    max_items: int | None = None,
+) -> tuple[str, list[dict[str, str]]]:
+    """Parse Kubernetes Official CVE JSON Feed (https://kubernetes.io/docs/reference/issues-security/official-cve-feed/index.json)."""
+    limit = max_items or settings.max_items_per_feed
+    payload = json.loads(json_bytes.decode("utf-8", errors="replace"))
+    items = payload.get("items", []) if isinstance(payload, dict) else []
+    entries: list[dict[str, str]] = []
+    for item in items[:limit]:
+        if not isinstance(item, dict):
+            continue
+        cve_id = str(item.get("id") or "").strip()
+        title = clean_html(str(item.get("title") or cve_id))
+        summary = clean_html(str(item.get("summary") or item.get("content_text") or title))
+        url = str(item.get("url") or item.get("external_url") or "https://kubernetes.io/docs/reference/issues-security/official-cve-feed/").strip()
+        pub = _parse_datetime(item.get("date_published") or item.get("date_modified"))
+        if cve_id and cve_id.upper() not in title.upper():
+            title = f"Kubernetes {cve_id} — {title}"
+        elif "kubernetes" not in title.lower():
+            title = f"Kubernetes: {title}"
+        entries.append(
+            {
+                "external_id": cve_id or url,
+                "title": title[:240],
+                "url": url,
+                "summary": summary[:1600],
+                "published_at": pub,
+            }
+        )
+    return str(payload.get("title") or "Kubernetes Official CVE Feed"), entries
+
+
+def parse_apple_security_html(
+    html_bytes: bytes,
+    *,
+    base_url: str = "https://support.apple.com/en-us/100100",
+    max_items: int | None = None,
+) -> tuple[str, list[dict[str, str]]]:
+    """Parse Apple Security Releases HTML table, skipping non-CVE releases."""
+    import re
+    from urllib.parse import urljoin
+
+    limit = max_items or settings.max_items_per_feed
+    text = html_bytes.decode("utf-8", errors="replace")
+    entries: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for row_html in re.findall(r"<tr\b[^>]*>(.*?)</tr>", text, re.IGNORECASE | re.DOTALL):
+        cells = re.findall(r"<td\b[^>]*>(.*?)</td>", row_html, re.IGNORECASE | re.DOTALL)
+        if len(cells) < 3:
+            continue
+        c0_raw, c1_raw, c2_raw = cells[0], cells[1], cells[2]
+        c0_text = clean_html(c0_raw)
+        if not c0_text or "no published cve" in c0_text.lower():
+            continue
+        link_m = re.search(r'<a\b[^>]*href=["\']([^"\']+)["\']', c0_raw, re.IGNORECASE)
+        href = link_m.group(1).strip() if link_m else ""
+        full_url = urljoin(base_url, href) if href else base_url
+        if full_url in seen and href:
+            continue
+        seen.add(full_url)
+        avail = clean_html(c1_raw)
+        rel_date = clean_html(c2_raw)
+        title = f"Apple Security Release: {c0_text}"
+        summary = f"Apple published security content for {c0_text} (available for: {avail or 'Apple platforms'}, released {rel_date})."
+        entries.append(
+            {
+                "external_id": full_url if href else f"apple:{c0_text}:{rel_date}",
+                "title": title[:240],
+                "url": full_url,
+                "summary": summary[:1600],
+                "published_at": _parse_datetime(rel_date),
+            }
+        )
+        if len(entries) >= limit:
+            break
+    return "Apple Security Releases", entries
+
+
+def parse_broadcom_vmsa_json(
+    json_bytes: bytes,
+    max_items: int | None = None,
+) -> tuple[str, list[dict[str, str]]]:
+    """Parse VMware by Broadcom Support Portal security advisory JSON API response."""
+    limit = max_items or settings.max_items_per_feed
+    payload = json.loads(json_bytes.decode("utf-8", errors="replace"))
+    data = payload.get("data", {}) if isinstance(payload, dict) else {}
+    rows = data.get("list", []) if isinstance(data, dict) else (payload if isinstance(payload, list) else [])
+    entries: list[dict[str, str]] = []
+    for item in rows[:limit]:
+        if not isinstance(item, dict):
+            continue
+        title = clean_html(str(item.get("title") or item.get("documentId") or ""))
+        if not title:
+            continue
+        doc_id = str(item.get("documentId") or item.get("notificationId") or title).strip()
+        sev = str(item.get("severity") or "").strip()
+        cves = str(item.get("affectedCve") or item.get("cve") or "").strip()
+        url = str(item.get("notificationUrl") or item.get("url") or "https://support.broadcom.com/web/ecx/security-advisory?segment=VC").strip()
+        if url.startswith("/"):
+            url = f"https://support.broadcom.com{url}"
+        pub_raw = str(item.get("published") or item.get("updated") or item.get("publishedDate") or "")
+        summary_parts = [f"Broadcom VMware Security Advisory ({doc_id})."]
+        if sev:
+            summary_parts.append(f"Severity: {sev}.")
+        if cves:
+            summary_parts.append(f"CVEs: {cves}.")
+        entries.append(
+            {
+                "external_id": f"broadcom-vmsa:{doc_id}",
+                "title": f"VMware {title}" if "vmware" not in title.lower() and "vmsa" not in title.lower() else title[:240],
+                "url": url,
+                "summary": " ".join(summary_parts)[:1600],
+                "published_at": _parse_datetime(pub_raw),
+            }
+        )
+    return "VMware by Broadcom Security Advisories (VMSA)", entries
+
+
+def parse_redhat_cvrf_json(
+    json_bytes: bytes,
+    max_items: int | None = None,
+) -> tuple[str, list[dict[str, str]]]:
+    """Parse Red Hat Security Data API (cvrf.json) into high/critical RHSA entries."""
+    limit = max_items or settings.max_items_per_feed
+    payload = json.loads(json_bytes.decode("utf-8", errors="replace"))
+    rows = payload if isinstance(payload, list) else []
+    entries: list[dict[str, str]] = []
+    for item in rows:
+        if not isinstance(item, dict):
+            continue
+        sev = str(item.get("severity") or "").strip().lower()
+        # Noise filter: skip low-severity routine package rebuilds
+        if sev and sev not in ("critical", "important", "high"):
+            continue
+        rhsa = str(item.get("RHSA") or "").strip()
+        cves = [str(c).upper() for c in (item.get("CVEs") or []) if c]
+        packages = [str(p) for p in (item.get("released_packages") or [])[:4]]
+        url = f"https://access.redhat.com/errata/{rhsa}" if rhsa else str(item.get("resource_url") or "https://access.redhat.com/security/security-updates/")
+        cve_label = f" ({', '.join(cves[:3])})" if cves else ""
+        title = f"Red Hat {sev.title() or 'Security'} Advisory {rhsa}{cve_label}"
+        summary = (
+            f"Red Hat Security Advisory {rhsa} ({sev or 'security'}) addressing {', '.join(cves[:6]) or 'multiple flaws'}. "
+            + (f"Packages: {', '.join(packages)}." if packages else "")
+        ).strip()
+        entries.append(
+            {
+                "external_id": rhsa or url,
+                "title": title[:240],
+                "url": url,
+                "summary": summary[:1600],
+                "published_at": _parse_datetime(item.get("released_on")),
+            }
+        )
+        if len(entries) >= limit:
+            break
+    return "Red Hat Security Advisories (RHSA)", entries
+
+
+SECURITY_SIGNAL_RE = None
+
+
+def _should_keep_entry(source: SourceOut, entry: dict[str, str]) -> bool:
+    """Filter out routine non-security maintenance/beta announcements for chatty feeds."""
+    import re
+
+    tags = {t.lower() for t in (source.tags or [])}
+    if "security-only-filter" not in tags:
+        return True
+    blob = f"{entry.get('title', '')} {entry.get('summary', '')}".lower()
+    if re.search(r"cve-\d{4}-\d{4,7}", blob):
+        return True
+    # Drop obvious Chrome/GitLab dev/beta/canary/maintenance noise without security keywords
+    if any(noise in blob for noise in ("chrome dev ", "chrome beta ", "canary channel", "stability and performance improvements")):
+        if not any(k in blob for k in ("security fix", "vulnerability", "zero-day", "0-day", "exploited", "critical", "high severity")):
+            return False
+    security_terms = (
+        "security",
+        "vulnerability",
+        "vulnerabilities",
+        "zero-day",
+        "0-day",
+        "exploit",
+        "critical",
+        "high severity",
+        "privilege escalation",
+        "remote code execution",
+        "arbitrary code",
+        "use after free",
+        "type confusion",
+        "sandbox escape",
+        "buffer overflow",
+        "authentication bypass",
+        "patch release",
+    )
+    return any(term in blob for term in security_terms)
+
+
+def _resolve_abusech_auth_key(db: Database | None = None) -> str | None:
+    if db is not None:
+        from .integrations import get_integration_key
+
+        key = get_integration_key(db, "abusech")
+        if key:
+            return key
     import os
     return (
         os.environ.get("ASTIC_ABUSECH_AUTH_KEY")
@@ -357,6 +561,8 @@ def _request_feed(
     pool: urllib3.PoolManager,
     url: str,
     feed_type: str,
+    *,
+    db: Database | None = None,
 ) -> tuple[urllib3.BaseHTTPResponse | None, str | None]:
     """Fetch a feed URL, applying abuse.ch Community API v1 Auth-Key headers and POST payloads when required."""
     lower_url = url.lower()
@@ -375,15 +581,15 @@ def _request_feed(
     if is_legacy_abusech_export:
         return None, (
             "Legacy keyless abuse.ch file export was retired (HTTP 410). "
-            "Switch to the Community API v1 endpoint and set ASTIC_ABUSECH_AUTH_KEY from https://auth.abuse.ch/"
+            "Switch to the Community API v1 endpoint and add your free Auth-Key in Integrations (https://auth.abuse.ch/)."
         )
 
     headers: dict[str, str] = {}
     if is_abusech_api:
-        auth_key = _resolve_abusech_auth_key()
+        auth_key = _resolve_abusech_auth_key(db)
         if not auth_key:
             return None, (
-                "Requires free abuse.ch Auth-Key (set ASTIC_ABUSECH_AUTH_KEY from https://auth.abuse.ch/)"
+                "Requires free abuse.ch Auth-Key (add in Integrations panel or set ASTIC_ABUSECH_AUTH_KEY from https://auth.abuse.ch/)"
             )
         headers["Auth-Key"] = auth_key
 
@@ -399,25 +605,54 @@ def _request_feed(
             encode_multipart=False,
             headers=headers,
         )
+    elif feed_type == "broadcom_vmsa_json":
+        headers["Content-Type"] = "application/json"
+        headers["Accept"] = "application/json"
+        body = json.dumps(
+            {
+                "pageNumber": 0,
+                "pageSize": 25,
+                "searchVal": "",
+                "segment": "VC",
+                "sortInfo": {"column": "", "order": ""},
+            }
+        ).encode("utf-8")
+        resp = pool.request("POST", url, body=body, headers=headers)
     else:
         resp = pool.request("GET", url, headers=headers or None)
 
     if resp.status == 401 and is_abusech_api:
-        return None, "HTTP 401 Unauthorized from abuse.ch API — verify ASTIC_ABUSECH_AUTH_KEY (https://auth.abuse.ch/)"
+        return None, "HTTP 401 Unauthorized from abuse.ch API — verify your Auth-Key in Integrations (https://auth.abuse.ch/)"
     if resp.status >= 400:
         return None, f"HTTP {resp.status}"
     return resp, None
 
 
-def test_feed(url: str, feed_type: str = "rss") -> FeedTestResponse:
+def test_feed(url: str, feed_type: str = "rss", *, db: Database | None = None) -> FeedTestResponse:
     """Fetch and parse a candidate feed URL to verify validity before saving."""
     pool = _http_pool()
     try:
-        resp, req_err = _request_feed(pool, url, feed_type)
+        resp, req_err = _request_feed(pool, url, feed_type, db=db)
         if req_err or resp is None:
             return FeedTestResponse(ok=False, error=req_err or "Failed to fetch feed")
         if feed_type == "cisa_kev_json":
             title, entries, _ = parse_cisa_kev_json(resp.data, max_items=5)
+            samples = [e["title"] for e in entries[:4]]
+            count = len(entries)
+        elif feed_type == "k8s_cve_json":
+            title, entries = parse_k8s_cve_json(resp.data, max_items=5)
+            samples = [e["title"] for e in entries[:4]]
+            count = len(entries)
+        elif feed_type == "apple_security_html":
+            title, entries = parse_apple_security_html(resp.data, base_url=url, max_items=5)
+            samples = [e["title"] for e in entries[:4]]
+            count = len(entries)
+        elif feed_type == "broadcom_vmsa_json":
+            title, entries = parse_broadcom_vmsa_json(resp.data, max_items=5)
+            samples = [e["title"] for e in entries[:4]]
+            count = len(entries)
+        elif feed_type == "redhat_cvrf_json":
+            title, entries = parse_redhat_cvrf_json(resp.data, max_items=5)
             samples = [e["title"] for e in entries[:4]]
             count = len(entries)
         elif feed_type == "ransomware_live_json":
@@ -473,6 +708,8 @@ def test_feed(url: str, feed_type: str = "rss") -> FeedTestResponse:
 def _fetch_single_source(
     source: SourceOut,
     pool: urllib3.PoolManager,
+    *,
+    db: Database | None = None,
 ) -> tuple[
     SourceOut,
     list[dict[str, str]],
@@ -483,12 +720,24 @@ def _fetch_single_source(
 ]:
     try:
         ft = source.feed_type
-        resp, req_err = _request_feed(pool, source.url, ft)
+        resp, req_err = _request_feed(pool, source.url, ft, db=db)
         if req_err or resp is None:
             return source, [], None, [], [], req_err or "Failed to fetch feed"
         if ft == "cisa_kev_json":
             _, entries, kev_map = parse_cisa_kev_json(resp.data)
             return source, entries, kev_map, [], [], None
+        if ft == "k8s_cve_json":
+            _, entries = parse_k8s_cve_json(resp.data)
+            return source, entries, None, [], [], None
+        if ft == "apple_security_html":
+            _, entries = parse_apple_security_html(resp.data, base_url=source.url)
+            return source, entries, None, [], [], None
+        if ft == "broadcom_vmsa_json":
+            _, entries = parse_broadcom_vmsa_json(resp.data)
+            return source, entries, None, [], [], None
+        if ft == "redhat_cvrf_json":
+            _, entries = parse_redhat_cvrf_json(resp.data)
+            return source, entries, None, [], [], None
         if ft == "ransomware_live_json":
             _, entries, victims = parse_ransomware_live_json(resp.data)
             return source, entries, None, [], victims, None
@@ -517,6 +766,7 @@ def _fetch_single_source(
             _, entries, iocs = parse_text_url_list(resp.data, source_name=source.name, source_url=source.url)
             return source, entries, None, iocs, [], None
         _, entries = parse_xml_feed(resp.data, base_url=source.url)
+        entries = [e for e in entries if _should_keep_entry(source, e)]
         return source, entries, None, [], [], None
     except Exception as exc:
         return source, [], None, [], [], str(exc)
@@ -529,7 +779,7 @@ def ingest_sources(
     enrich: bool = True,
     recluster: bool = True,
 ) -> IngestResult:
-    """Fetch enabled RSS/JSON/CSV sources concurrently, persist IOCs & victims, enrich CVEs, and re-cluster."""
+    """Fetch enabled RSS/JSON/CSV sources concurrently, persist IOCs & victims, enrich CVEs & IOCs, and re-cluster."""
     started = time.monotonic()
     db.expire_stale_iocs()
     sources = db.list_sources(enabled_only=source_ids is None)
@@ -547,7 +797,7 @@ def ingest_sources(
     kev_catalog: dict[str, dict[str, Any]] | None = None
 
     with ThreadPoolExecutor(max_workers=min(settings.max_concurrent_fetches, max(1, len(sources)))) as executor:
-        futures = [executor.submit(_fetch_single_source, s, pool) for s in sources]
+        futures = [executor.submit(_fetch_single_source, s, pool, db=db) for s in sources]
         for fut in as_completed(futures):
             src, entries, maybe_kev, parsed_iocs, parsed_victims, err = fut.result()
             if maybe_kev:
@@ -629,7 +879,10 @@ def ingest_sources(
         )
 
     if enrich:
+        from .enrichment import enrich_iocs
         from .threat_actors import sync_etda_threat_actors
+
+        enrich_iocs(db, http=pool, max_lookups=15)
 
         last_etda = db.get_meta("etda_last_sync_at")
         should_sync_etda = True

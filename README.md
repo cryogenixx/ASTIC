@@ -4,15 +4,15 @@
 
 # ASTIC — Cyber Threat Intelligence, Adversary & Hunt Aggregator
 
-ASTIC aggregates **35 curated cybersecurity RSS/Atom/RDF/JSON/text feeds** across vulnerabilities, adversary campaigns, ransomware leak sites, expiring IOCs, tradecraft, and detection rules:
+ASTIC aggregates **54 curated cybersecurity RSS/Atom/RDF/JSON/HTML/text feeds** across vulnerabilities, Tier-1 vendor PSIRTs, adversary campaigns, ransomware leak sites, expiring IOCs, tradecraft, and detection rules:
 
-- **CVE & KEV Releases** (CISA KEV Catalog)
+- **CVE & KEV Releases** (CISA KEV Catalog, Zero Day Initiative Published Advisories)
 - **Gov & CERT Bulletins** (CISA Advisories, UK NCSC, CERT-EU, JPCERT/CC)
-- **Major Vendor Advisories** (Microsoft MSRC, Cisco PSIRT, Fortinet FortiGuard, Palo Alto Networks)
-- **Active Adversary Campaigns & Leak Sites** (CrowdStrike, Google Threat Intelligence / Mandiant, Unit 42, Cisco Talos, Huntress, Ransomware.live)
+- **Major Vendor, Cloud & Browser PSIRTs** (Microsoft MSRC, Cisco PSIRT, Fortinet FortiGuard, Palo Alto Networks, Ivanti, SonicWall, VMware/Broadcom VMSA, Okta, AWS Security Bulletins, Google Cloud Security Bulletins, Kubernetes Official CVE Feed, GitLab Security Releases, Chrome Security Releases, Apple Security Releases, Mozilla, Red Hat RHSA, Ubuntu USN)
+- **Active Adversary Campaigns & Leak Sites** (CrowdStrike, Google Threat Intelligence / Mandiant, Unit 42, Cisco Talos, Check Point Research, Huntress, Ransomware.live — enriched with **MITRE ATT&CK** and **ETDA Threat Group Cards**)
 - **Detection Content** (SigmaHQ, Elastic Detection Rules, Nuclei Templates, YARA-Forge, Neo23x0 Signature-Base)
 - **Tradecraft & Short-Lived IOCs** (LOLDrivers, LOLRMM, OpenPhish, Emerging Threats Compromised IPs, The DFIR Report, Red Canary, SANS ISC, plus optional `Auth-Key` feeds for abuse.ch ThreatFox, URLhaus, and MalwareBazaar)
-- **Supply Chain & Security News** (GitHub Security Blog, Socket.dev, BleepingComputer, The Hacker News, Krebs on Security)
+- **Supply Chain & Security News** (JFrog Security Research, Datadog Security Labs, Snyk, Sonatype, GitHub Security Blog, Socket.dev, BleepingComputer, The Hacker News, Krebs on Security)
 
 ## Key Capabilities
 
@@ -112,62 +112,64 @@ ASTIC aggregates **35 curated cybersecurity RSS/Atom/RDF/JSON/text feeds** acros
 
 Ready-to-use `cron` and `systemd` timer templates are included under `deploy/` (`deploy/astic.cron`, `deploy/astic-poll.service`, `deploy/astic-poll.timer`), and a ready-to-copy environment template is provided in `.env.example`.
 
-### 5. Setting Up abuse.ch Community API Feeds (`Auth-Key`)
+### 5. Setting Up Free-Tier API Keys (Self-Service UI, `.env`, or GitHub Actions)
 
-abuse.ch retired its legacy keyless file exports (`HTTP 410 Gone`). All three abuse.ch feeds in ASTIC (**ThreatFox**, **URLhaus**, and **MalwareBazaar**) use the official **Community API v1** endpoints and share a single free **`Auth-Key`** sent strictly via the `Auth-Key` HTTP header (never embedded in feed URLs):
+ASTIC works **100% keyless out of the box** (including always-on keyless **CISA SSVC**, **Shodan InternetDB**, **ProjectDiscovery Nuclei CVE mapping**, **CISA KEV**, **FIRST EPSS**, and **ETDA Threat Group Cards**). To unlock deeper exploit, CPE, noise-filtering, and IOC telemetry, users can enter their own free-tier API keys right inside the web UI (**API Keys** button in the top bar — encrypted at rest in SQLite with Fernet + live **Test Connection**), via `.env`, or via GitHub Actions Secrets:
 
-| Feed in ASTIC | Official API v1 Endpoint | Request Method | Default IOC TTL |
-| :--- | :--- | :--- | :---: |
-| `abuse.ch ThreatFox Recent IOCs` | `https://threatfox-api.abuse.ch/api/v1/` | `POST` JSON (`get_iocs`, last 3d) | 7d IP / 14d URL / 30d Domain & Hash |
-| `abuse.ch URLhaus Malicious URLs` | `https://urlhaus-api.abuse.ch/v1/urls/recent/limit/100/` | `GET` | 14d URL |
-| `abuse.ch MalwareBazaar Recent Hashes` | `https://mb-api.abuse.ch/api/v1/` | `POST` form (`get_recent`, 100) | 30d SHA256 |
+| Provider | Free Tier & Signal Added | Env Var / GitHub Secret | Signup Link |
+| :--- | :--- | :--- | :--- |
+| **VulnCheck Community** | Free forever (1,000 req/min) — **VulnCheck KEV** (~3× larger/faster than CISA KEV) + XDB exploit counts | `ASTIC_VULNCHECK_API_KEY` | https://vulncheck.com/register |
+| **NIST NVD API v2** | Free (50 req/30s) — authoritative **CPE 2.3** vendor/product matching for Client Profiles + CVSS fallback | `ASTIC_NVD_API_KEY` | https://nvd.nist.gov/developers/request-an-api-key |
+| **GreyNoise Community** | Free (50 lookups/week; requires work/business email) — tags IP IOCs as **RIOT** (benign) / **noise** / **malicious** | `ASTIC_GREYNOISE_API_KEY` | https://viz.greynoise.io/signup |
+| **AlienVault OTX (LevelBlue)** | Free unlimited — community **pulse counts** & malware/actor tags on IP, domain, and hash IOCs | `ASTIC_OTX_API_KEY` | https://otx.alienvault.com/ |
+| **abuse.ch Community API** | Free Auth-Key — auto-enables **ThreatFox**, **URLhaus**, and **MalwareBazaar** IOC feeds | `ASTIC_ABUSECH_AUTH_KEY` | https://auth.abuse.ch/ |
 
-> **Out-of-the-box behavior:** Without an `Auth-Key`, these three feeds stay disabled by default so keyless installs don't log `401`/`410` errors, while **OpenPhish**, **Emerging Threats Compromised IPs**, and **LOLDrivers** continue ingesting live expiring IOCs with zero keys required.
+#### Step-by-step setup for each free provider
 
-#### Step 1 — Generate your free abuse.ch Auth-Key
-1. Sign in to the **abuse.ch Authentication Portal** at https://auth.abuse.ch/ (connect at least one backup login provider such as GitHub, Google, or LinkedIn and click **Save profile**).
-2. Under the **Optional** section of your profile, click **Generate Key** to create your personal `Auth-Key`.
-3. Review the [abuse.ch Fair Use Principles](https://abuse.ch/)—personal/non-commercial use is covered by the free Community Auth-Key; commercial or MSSP redistribution requires a Spamhaus/abuse.ch commercial subscription.
+1. **VulnCheck Community (`ASTIC_VULNCHECK_API_KEY`)**
+   - Register a free Community account at https://vulncheck.com/register.
+   - Sign in to the VulnCheck Console → **API Tokens** → **Create Token**.
+   - Paste the Bearer token into ASTIC **API Keys → VulnCheck Community** (or set `ASTIC_VULNCHECK_API_KEY`) and click **Test**.
+2. **NIST NVD API v2 (`ASTIC_NVD_API_KEY`)**
+   - Request a free key at https://nvd.nist.gov/developers/request-an-api-key using your email and organization name.
+   - Click the activation link NIST emails you (usually within 1–2 minutes) to reveal your UUID key.
+   - Paste the key into ASTIC **API Keys → NIST NVD API v2** (or set `ASTIC_NVD_API_KEY`) and click **Test**.
+3. **GreyNoise Community (`ASTIC_GREYNOISE_API_KEY`)**
+   - Sign up at https://viz.greynoise.io/signup with a **business/organization email** *(free webmail domains like Gmail/ProtonMail do not receive Community API keys)*.
+   - Open your GreyNoise Visualizer **Profile → API Key**, copy the key, and paste it into ASTIC **API Keys → GreyNoise Community** (or set `ASTIC_GREYNOISE_API_KEY`). ASTIC caches IP results for 24h and caps lookups per run to respect the 50/week cap.
+4. **AlienVault OTX (`ASTIC_OTX_API_KEY`)**
+   - Create a free account at https://otx.alienvault.com/.
+   - Click your avatar → **Settings** → copy your **OTX Key**.
+   - Paste it into ASTIC **API Keys → AlienVault OTX** (or set `ASTIC_OTX_API_KEY`) and click **Test**.
+5. **abuse.ch Community API (`ASTIC_ABUSECH_AUTH_KEY`)**
+   - Sign in at https://auth.abuse.ch/ (connect at least one backup login provider and click **Save profile**).
+   - Under **Optional**, click **Generate Key** to create your personal `Auth-Key`.
+   - Paste it into ASTIC **API Keys → abuse.ch Community API** (or set `ASTIC_ABUSECH_AUTH_KEY`) — ASTIC automatically enables **ThreatFox**, **URLhaus**, and **MalwareBazaar** via the `Auth-Key` header.
 
-#### Step 2 — Configure `ASTIC_ABUSECH_AUTH_KEY`
-
-- **Local / CLI:**
+#### Where to put keys depending on deployment
+- **Self-hosted / Local Web UI (Recommended):** Click **API Keys** in the top bar, paste your key, click **Save Key**, and click **Test**. Keys are encrypted at rest in SQLite and never exposed in static exports.
+- **Self-hosted `.env` / CLI / `systemd`:**
   ```bash
-  export ASTIC_ABUSECH_AUTH_KEY="your-abusech-auth-key"
+  cp .env.example .env && chmod 600 .env
+  # Fill in any ASTIC_*_API_KEY values you want (never commit .env)
   ./astic ingest
   ```
-- **Self-hosted VM (`systemd` / Lightsail / Linux server):**
-  ```bash
-  cp .env.example .env
-  chmod 600 .env
-  # Edit .env and set ASTIC_ABUSECH_AUTH_KEY=your-abusech-auth-key
-  ```
-  `deploy/astic-poll.service` automatically loads `.env` via `EnvironmentFile=-/home/antigravity/astic/.env`. Never commit `.env` (it is already ignored by `.gitignore`).
-- **GitHub Actions & GitHub Pages demo:**
-  1. Open your repository on GitHub → **Settings → Secrets and variables → Actions**.
-  2. Click **New repository secret**, name it `ASTIC_ABUSECH_AUTH_KEY`, and paste your key.
-  3. On the next scheduled 6-hour run (or manual **Run workflow** dispatch), `.github/workflows/update-intelligence.yml` automatically passes the secret and enables all three abuse.ch feeds.
+- **GitHub Actions & GitHub Pages forks:** Add any of the 5 secret names above under **Settings → Secrets and variables → Actions** in your repository. `.github/workflows/update-intelligence.yml` passes them automatically during the 6-hour scheduled refresh without ever committing keys to git or static JSON.
 
-#### Step 3 — Verify ingestion
-```bash
-# Test connectivity using the Auth-Key header
-./astic sources test "https://threatfox-api.abuse.ch/api/v1/" --feed-type threatfox_json
-./astic sources test "https://urlhaus-api.abuse.ch/v1/urls/recent/limit/100/" --feed-type urlhaus_json
-./astic sources test "https://mb-api.abuse.ch/api/v1/" --feed-type malwarebazaar_json
+### 6. Multi-Client Organization Profiles & "Relevance to Us"
 
-# Auto-enable the 3 feeds (if previously disabled) and ingest live IOCs
-PYTHONPATH=backend python3 -c "from astic.database import Database; Database().reset_default_sources()"
-./astic ingest
-./astic iocs list
-```
+Use the **Client / Org Profile** switcher at the top of the dashboard to track broad cross-sector threats while scoring relevance for individual clients or environments:
+- Define **Tech-Stack Vendors**, **Specific Products / CPE Keywords**, **Industry Sectors**, **Regions/Countries**, **Watched Domains**, and **Custom Keywords**.
+- Global **Priority Score** stays intact; matching clusters gain a separate **Relevance Score (0–100)** + match-reason chips (`CPE/Product`, `Stack`, `Sector`, `Region`, `Domain`), with `Combined (Priority + Relevance)` and `Profile Relevance` sort modes plus a `Matches Profile Only` toggle.
+- **OPSEC Guarantee:** On live self-hosted ASTIC, profiles live in SQLite (`/api/profiles`) and are **excluded** from static exports. On the public GitHub Pages demo, profiles live strictly in your browser's `localStorage` (with JSON Export/Import) and never touch GitHub.
 
-### 6. GitHub Actions Automation & Live Demo (GitHub Pages)
+### 7. GitHub Actions Automation & Live Demo (GitHub Pages)
 
-- **Live Demo Site:** https://cryogenixx.github.io/ASTIC/ *(auto-refreshed every 6 hours from live feeds; edits to sources, IOCs, watchlists, and Org Watch Profile are saved locally in your browser sandbox)*
+- **Live Demo Site:** https://cryogenixx.github.io/ASTIC/ *(auto-refreshed every 6 hours from live feeds; edits to sources, IOCs, watchlists, and Client Profiles are saved locally in your browser sandbox)*
 - **`.github/workflows/ci.yml` (`ASTIC CI`):** Verifies built-in UI JavaScript syntax, runs the Python unit test suite, and smoke-tests the static snapshot exporter on every push and PR.
-- **`.github/workflows/update-intelligence.yml` (`Update Intelligence & Deploy GitHub Pages`):** Runs every 6 hours (`cron: "0 */6 * * *"`) or on manual dispatch, caches `data/astic.db` for 3-day/weekly trend continuity, ingests all 35 curated feeds (automatically enabling ThreatFox, URLhaus, and MalwareBazaar when `ASTIC_ABUSECH_AUTH_KEY` is set as a repository secret), evaluates watchlist alerts, posts a Top-5 threat summary, uploads `astic-digests` and `astic-snapshot` artifacts, and deploys the updated demo snapshot to GitHub Pages.
+- **`.github/workflows/update-intelligence.yml` (`Update Intelligence & Deploy GitHub Pages`):** Runs every 6 hours (`cron: "0 */6 * * *"`) or on manual dispatch, caches `data/astic.db` for 3-day/weekly trend continuity, ingests all 54 curated feeds (including the Tier-1 vendor/cloud/browser PSIRT pack with smart security-only noise filtering), runs keyless + optional API-key enrichers, evaluates watchlist alerts, and deploys the updated demo snapshot to GitHub Pages.
 
-### 7. Authentication, Per-User Sessions, TOTP MFA & Okta OIDC SSO
+### 8. Authentication, Per-User Sessions, TOTP MFA & Okta OIDC SSO
 
 ASTIC protects all API and web routes with per-user `HttpOnly` sessions by default (`ASTIC_AUTH_ENABLED=true`):
 
@@ -188,7 +190,7 @@ ASTIC protects all API and web routes with per-user `HttpOnly` sessions by defau
 ./astic users okta-status
 ```
 
-### 8. Run the Web Dashboard
+### 9. Run the Web Dashboard
 
 **Option A — Instant built-in UI (served directly by FastAPI, with automatic background polling & auth):**
 
@@ -211,7 +213,7 @@ cd frontend && npm install && npm run dev
 | :--- | :--- | :--- |
 | `ASTIC_DB_PATH` | SQLite database file path | `./data/astic.db` |
 | `ASTIC_AUTH_ENABLED` | Require user sign-in on API & web UI | `true` |
-| `ASTIC_SECRET_KEY` | Encryption key for TOTP/Okta secrets (auto-generated in DB if unset) | auto |
+| `ASTIC_SECRET_KEY` | Encryption key for TOTP/Okta/API-key secrets (auto-generated in DB if unset) | auto |
 | `ASTIC_SESSION_TTL_HOURS` | Session cookie lifetime in hours | `24` |
 | `ASTIC_COOKIE_SECURE` | Set `Secure` cookie flag (enable behind HTTPS) | `false` |
 | `ASTIC_ALLOW_REGISTRATION` | Allow self-service analyst signup after admin bootstrap | `true` |
@@ -225,7 +227,10 @@ cd frontend && npm install && npm run dev
 | `ASTIC_OKTA_TRUST_IDP_MFA` | Honor Okta IdP MFA (`amr` claim) without re-prompting local TOTP | `true` |
 | `ASTIC_POLLING_ENABLED` | Enable in-process background polling in `serve` | `true` |
 | `ASTIC_POLLING_CHECK_INTERVAL_SECONDS` | Scheduler tick interval in seconds | `60` |
-| `ASTIC_NVD_API_KEY` | Optional NVD API v2 key for fallback CVSS lookups | unset |
+| `ASTIC_VULNCHECK_API_KEY` | Optional free VulnCheck Community token (`https://vulncheck.com/register`) | unset |
+| `ASTIC_NVD_API_KEY` | Optional free NIST NVD API v2 key for fast CVSS & CPE extraction | unset |
+| `ASTIC_GREYNOISE_API_KEY` | Optional free GreyNoise Community key for IP RIOT/noise filtering | unset |
+| `ASTIC_OTX_API_KEY` | Optional free AlienVault OTX key for IOC pulse enrichment | unset |
 | `ASTIC_ABUSECH_AUTH_KEY` | Optional free abuse.ch Community API Auth-Key (`https://auth.abuse.ch/`) — auto-enables ThreatFox, URLhaus & MalwareBazaar | unset |
 | `ASTIC_LLM_API_KEY` | Optional OpenAI-compatible key for Stage-3 cluster synthesis | unset |
 | `ASTIC_MISP_URL` / `ASTIC_MISP_API_KEY` | Optional MISP server URL & key for `--push` | unset |

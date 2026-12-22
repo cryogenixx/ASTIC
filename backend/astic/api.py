@@ -41,9 +41,11 @@ from .clustering import rebuild_clusters
 from .config import settings
 from .database import Database
 from .demo_data import seed_demo_data
+from .enrichment import enrich_iocs
 from .extraction import ATTACK_VECTOR_RULES, THREAT_ACTOR_KEYWORDS, VENDOR_KEYWORDS
 from .hunt_cql import generate_cql_hunt_for_cluster
 from .ingestion import ingest_sources, test_feed
+from .integrations import list_integrations, save_integration_key, test_integration_connection
 from .intel_feeds import check_hudson_rock_domain
 from .misp_export import export_clusters_to_misp, push_clusters_to_misp
 from .models import (
@@ -56,6 +58,9 @@ from .models import (
     BriefingOut,
     BriefingRequest,
     CATEGORY_LABELS,
+    ClientProfileCreate,
+    ClientProfileOut,
+    ClientProfileUpdate,
     ClusterOut,
     CqlHuntOut,
     CveEnrichment,
@@ -67,6 +72,11 @@ from .models import (
     IOCCreate,
     IOCOut,
     IngestResult,
+    IntegrationKeyUpdate,
+    IntegrationOut,
+    IntegrationSaveResponse,
+    IntegrationTestRequest,
+    IntegrationTestResponse,
     LoginRequest,
     LoginResponse,
     OrgWatchProfileOut,
@@ -93,6 +103,7 @@ from .models import (
     StatsOut,
     UserOut,
 )
+from .relevance import score_cluster_relevance
 from .scheduler import PollingScheduler
 
 
@@ -677,7 +688,7 @@ def create_app(
         payload: FeedTestRequest,
         _auth: tuple[UserOut | None, SessionOut | None] = Depends(require_session),
     ) -> FeedTestResponse:
-        return test_feed(str(payload.url), feed_type=payload.feed_type)
+        return test_feed(str(payload.url), feed_type=payload.feed_type, db=db)
 
     @app.post("/api/sources/reset-defaults")
     def reset_defaults(_auth: tuple[UserOut | None, SessionOut | None] = Depends(require_session)) -> dict[str, int]:
@@ -753,7 +764,9 @@ def create_app(
         min_epss: float | None = Query(default=None, ge=0.0, le=1.0),
         min_priority: float | None = Query(default=None, ge=0.0, le=100.0),
         hours: int | None = Query(default=None, ge=1, le=2160),
-        sort: str = Query(default="priority", pattern="^(priority|recent|newest|cvss|epss|sources)$"),
+        profile_id: int | None = None,
+        relevant_only: bool = False,
+        sort: str = Query(default="priority", pattern="^(priority|recent|newest|cvss|epss|sources|relevance|combined)$"),
         limit: int = Query(default=100, ge=1, le=300),
         _auth: tuple[UserOut | None, SessionOut | None] = Depends(require_session),
     ) -> list[ClusterOut]:
@@ -761,7 +774,9 @@ def create_app(
         if hours is not None:
             dt = datetime.now(timezone.utc) - timedelta(hours=hours)
             since_iso = dt.replace(microsecond=0).isoformat().replace("+00:00", "Z")
-        return db.list_clusters(
+        db_sort = sort if sort not in ("relevance", "combined") else "priority"
+        fetch_limit = max(limit, 250) if (profile_id is not None and (relevant_only or sort in ("relevance", "combined"))) else limit
+        clusters = db.list_clusters(
             search=search,
             category=category,
             attack_vector=attack_vector,
@@ -771,18 +786,49 @@ def create_app(
             min_epss=min_epss,
             min_priority=min_priority,
             since_iso=since_iso,
-            sort=sort,
-            limit=limit,
+            sort=db_sort,
+            limit=fetch_limit,
         )
+        if profile_id is not None:
+            profile = db.get_client_profile(profile_id)
+            if profile:
+                for cl in clusters:
+                    cl.relevance = score_cluster_relevance(cl, profile)
+                if relevant_only:
+                    clusters = [cl for cl in clusters if cl.relevance and cl.relevance.score > 0]
+                if sort == "relevance":
+                    clusters.sort(
+                        key=lambda cl: (
+                            cl.relevance.score if cl.relevance else 0.0,
+                            cl.priority_score,
+                            cl.last_seen,
+                        ),
+                        reverse=True,
+                    )
+                elif sort == "combined":
+                    clusters.sort(
+                        key=lambda cl: (
+                            (cl.priority_score * 0.55) + ((cl.relevance.score if cl.relevance else 0.0) * 0.45),
+                            cl.priority_score,
+                            cl.last_seen,
+                        ),
+                        reverse=True,
+                    )
+        return clusters[:limit]
 
     @app.get("/api/clusters/{cluster_id}", response_model=ClusterOut)
     def get_cluster(
         cluster_id: int,
+        profile_id: int | None = None,
         _auth: tuple[UserOut | None, SessionOut | None] = Depends(require_session),
     ) -> ClusterOut:
         cluster = db.get_cluster(cluster_id)
         if not cluster:
             raise HTTPException(status_code=404, detail="Cluster not found")
+        if profile_id is not None:
+            profile = db.get_client_profile(profile_id)
+            if profile:
+                cluster.relevance = score_cluster_relevance(cluster, profile)
         return cluster
 
     @app.get("/api/cves", response_model=list[CveEnrichment])
@@ -1179,6 +1225,83 @@ def create_app(
         _auth: tuple[UserOut | None, SessionOut | None] = Depends(require_session),
     ) -> dict[str, Any]:
         return check_hudson_rock_domain(db, domain)
+
+    @app.post("/api/iocs/enrich")
+    def enrich_iocs_endpoint(
+        max_lookups: int = Query(default=15, ge=1, le=60),
+        _auth: tuple[UserOut | None, SessionOut | None] = Depends(require_session),
+    ) -> dict[str, int]:
+        count = enrich_iocs(db, max_lookups=max_lookups)
+        return {"enriched_count": count}
+
+    # ---- Self-Service Integrations & Free-Tier API Keys ----
+
+    @app.get("/api/integrations", response_model=list[IntegrationOut])
+    def list_integrations_endpoint(
+        _auth: tuple[UserOut | None, SessionOut | None] = Depends(require_session),
+    ) -> list[IntegrationOut]:
+        return list_integrations(db)
+
+    @app.put("/api/integrations/{provider_id}", response_model=IntegrationSaveResponse)
+    def save_integration_key_endpoint(
+        provider_id: str,
+        payload: IntegrationKeyUpdate,
+        _auth: tuple[UserOut | None, SessionOut | None] = Depends(require_session),
+    ) -> IntegrationSaveResponse:
+        try:
+            integration, unlocked = save_integration_key(db, provider_id, payload.api_key)
+            return IntegrationSaveResponse(integration=integration, unlocked_feeds=unlocked)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    @app.post("/api/integrations/{provider_id}/test", response_model=IntegrationTestResponse)
+    def test_integration_endpoint(
+        provider_id: str,
+        payload: IntegrationTestRequest | None = None,
+        _auth: tuple[UserOut | None, SessionOut | None] = Depends(require_session),
+    ) -> IntegrationTestResponse:
+        override = payload.api_key if payload else None
+        return test_integration_connection(db, provider_id, override_key=override)
+
+    # ---- Multi-Client Organization Profiles ----
+
+    @app.get("/api/profiles", response_model=list[ClientProfileOut])
+    def list_client_profiles_endpoint(
+        _auth: tuple[UserOut | None, SessionOut | None] = Depends(require_session),
+    ) -> list[ClientProfileOut]:
+        return db.list_client_profiles()
+
+    @app.post("/api/profiles", response_model=ClientProfileOut, status_code=201)
+    def create_client_profile_endpoint(
+        payload: ClientProfileCreate,
+        _auth: tuple[UserOut | None, SessionOut | None] = Depends(require_session),
+    ) -> ClientProfileOut:
+        try:
+            return db.create_client_profile(payload)
+        except sqlite3.IntegrityError:
+            raise HTTPException(status_code=409, detail="A client profile with this name already exists")
+
+    @app.put("/api/profiles/{profile_id}", response_model=ClientProfileOut)
+    def update_client_profile_endpoint(
+        profile_id: int,
+        payload: ClientProfileUpdate,
+        _auth: tuple[UserOut | None, SessionOut | None] = Depends(require_session),
+    ) -> ClientProfileOut:
+        try:
+            updated = db.update_client_profile(profile_id, payload)
+        except sqlite3.IntegrityError:
+            raise HTTPException(status_code=409, detail="Another client profile already uses this name")
+        if not updated:
+            raise HTTPException(status_code=404, detail="Client profile not found")
+        return updated
+
+    @app.delete("/api/profiles/{profile_id}", status_code=204)
+    def delete_client_profile_endpoint(
+        profile_id: int,
+        _auth: tuple[UserOut | None, SessionOut | None] = Depends(require_session),
+    ) -> None:
+        if not db.delete_client_profile(profile_id):
+            raise HTTPException(status_code=404, detail="Client profile not found")
 
     # ---- Built-in Web UI Static Serving ----
     if STATIC_DIR.exists():

@@ -17,6 +17,9 @@ from .models import (
     AlertRuleOut,
     AlertRuleUpdate,
     ArticleOut,
+    ClientProfileCreate,
+    ClientProfileOut,
+    ClientProfileUpdate,
     ClusterOut,
     CveEnrichment,
     ExposureMentionCreate,
@@ -172,6 +175,15 @@ CREATE TABLE IF NOT EXISTS cves (
     vuln_name TEXT,
     description TEXT,
     poc_references_json TEXT NOT NULL DEFAULT '[]',
+    ssvc_exploitation TEXT,
+    ssvc_automatable TEXT,
+    ssvc_technical_impact TEXT,
+    in_vulncheck_kev INTEGER NOT NULL DEFAULT 0,
+    vulncheck_xdb_count INTEGER NOT NULL DEFAULT 0,
+    has_nuclei_template INTEGER NOT NULL DEFAULT 0,
+    nuclei_template_url TEXT,
+    cpes_json TEXT NOT NULL DEFAULT '[]',
+    affected_products_json TEXT NOT NULL DEFAULT '[]',
     updated_at TEXT
 );
 
@@ -290,6 +302,7 @@ CREATE TABLE IF NOT EXISTS iocs (
     reference_url TEXT,
     cluster_id INTEGER,
     tags_json TEXT NOT NULL DEFAULT '[]',
+    enrichment_json TEXT NOT NULL DEFAULT '{}',
     first_seen_at TEXT NOT NULL,
     last_seen_at TEXT NOT NULL,
     expires_at TEXT NOT NULL,
@@ -347,6 +360,20 @@ CREATE TABLE IF NOT EXISTS threat_actors (
     updated_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS client_profiles (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL UNIQUE,
+    description TEXT NOT NULL DEFAULT '',
+    sectors_json TEXT NOT NULL DEFAULT '[]',
+    countries_json TEXT NOT NULL DEFAULT '[]',
+    vendors_json TEXT NOT NULL DEFAULT '[]',
+    products_json TEXT NOT NULL DEFAULT '[]',
+    domains_json TEXT NOT NULL DEFAULT '[]',
+    keywords_json TEXT NOT NULL DEFAULT '[]',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS metadata (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
@@ -364,7 +391,7 @@ CREATE INDEX IF NOT EXISTS idx_ransomware_discovered ON ransomware_victims(disco
 CREATE INDEX IF NOT EXISTS idx_exposures_observed ON exposure_mentions(status, observed_at DESC);
 """
 
-CURATED_FEED_PACK_VERSION = "2026-12-22-supply-chain-etda"
+CURATED_FEED_PACK_VERSION = "2026-12-22-tier1-psirt-v2"
 
 
 class Database:
@@ -397,8 +424,24 @@ class Database:
             if "owner_user_id" not in cols:
                 conn.execute("ALTER TABLE alert_rules ADD COLUMN owner_user_id INTEGER REFERENCES users(id) ON DELETE CASCADE")
             cve_cols = {r["name"] for r in conn.execute("PRAGMA table_info(cves)").fetchall()}
-            if "vuln_name" not in cve_cols:
-                conn.execute("ALTER TABLE cves ADD COLUMN vuln_name TEXT")
+            cve_migrations = [
+                ("vuln_name", "TEXT"),
+                ("ssvc_exploitation", "TEXT"),
+                ("ssvc_automatable", "TEXT"),
+                ("ssvc_technical_impact", "TEXT"),
+                ("in_vulncheck_kev", "INTEGER NOT NULL DEFAULT 0"),
+                ("vulncheck_xdb_count", "INTEGER NOT NULL DEFAULT 0"),
+                ("has_nuclei_template", "INTEGER NOT NULL DEFAULT 0"),
+                ("nuclei_template_url", "TEXT"),
+                ("cpes_json", "TEXT NOT NULL DEFAULT '[]'"),
+                ("affected_products_json", "TEXT NOT NULL DEFAULT '[]'"),
+            ]
+            for col_name, col_def in cve_migrations:
+                if col_name not in cve_cols:
+                    conn.execute(f"ALTER TABLE cves ADD COLUMN {col_name} {col_def}")
+            ioc_cols = {r["name"] for r in conn.execute("PRAGMA table_info(iocs)").fetchall()}
+            if "enrichment_json" not in ioc_cols:
+                conn.execute("ALTER TABLE iocs ADD COLUMN enrichment_json TEXT NOT NULL DEFAULT '{}'")
 
             count = conn.execute("SELECT COUNT(*) FROM sources").fetchone()[0]
             seeded = conn.execute(
@@ -564,6 +607,21 @@ class Database:
         with self.connect() as conn:
             row = conn.execute("SELECT value FROM metadata WHERE key = ?", (key,)).fetchone()
             return row["value"] if row else None
+
+    def delete_meta(self, key: str) -> None:
+        with self.connect() as conn:
+            conn.execute("DELETE FROM metadata WHERE key = ?", (key,))
+
+    def enable_sources_by_feed_types(self, feed_types: list[str]) -> int:
+        if not feed_types:
+            return 0
+        placeholders = ",".join("?" for _ in feed_types)
+        with self.connect() as conn:
+            cur = conn.execute(
+                f"UPDATE sources SET enabled = 1 WHERE feed_type IN ({placeholders}) AND enabled = 0",
+                tuple(feed_types),
+            )
+            return int(cur.rowcount or 0)
 
     # ---- Source CRUD ----
 
@@ -953,8 +1011,11 @@ class Database:
                 (cve_id, cvss_score, cvss_version, cvss_severity, cvss_vector,
                  epss_score, epss_percentile, in_kev, kev_date_added, kev_due_date,
                  kev_ransomware_use, exploit_maturity, cwe_ids_json, attack_vector,
-                 vuln_name, description, poc_references_json, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 vuln_name, description, poc_references_json,
+                 ssvc_exploitation, ssvc_automatable, ssvc_technical_impact,
+                 in_vulncheck_kev, vulncheck_xdb_count, has_nuclei_template,
+                 nuclei_template_url, cpes_json, affected_products_json, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(cve_id) DO UPDATE SET
                     cvss_score = COALESCE(excluded.cvss_score, cves.cvss_score),
                     cvss_version = COALESCE(excluded.cvss_version, cves.cvss_version),
@@ -972,6 +1033,15 @@ class Database:
                     vuln_name = COALESCE(excluded.vuln_name, cves.vuln_name),
                     description = COALESCE(excluded.description, cves.description),
                     poc_references_json = CASE WHEN excluded.poc_references_json != '[]' THEN excluded.poc_references_json ELSE cves.poc_references_json END,
+                    ssvc_exploitation = COALESCE(excluded.ssvc_exploitation, cves.ssvc_exploitation),
+                    ssvc_automatable = COALESCE(excluded.ssvc_automatable, cves.ssvc_automatable),
+                    ssvc_technical_impact = COALESCE(excluded.ssvc_technical_impact, cves.ssvc_technical_impact),
+                    in_vulncheck_kev = MAX(excluded.in_vulncheck_kev, cves.in_vulncheck_kev),
+                    vulncheck_xdb_count = MAX(excluded.vulncheck_xdb_count, cves.vulncheck_xdb_count),
+                    has_nuclei_template = MAX(excluded.has_nuclei_template, cves.has_nuclei_template),
+                    nuclei_template_url = COALESCE(excluded.nuclei_template_url, cves.nuclei_template_url),
+                    cpes_json = CASE WHEN excluded.cpes_json != '[]' THEN excluded.cpes_json ELSE cves.cpes_json END,
+                    affected_products_json = CASE WHEN excluded.affected_products_json != '[]' THEN excluded.affected_products_json ELSE cves.affected_products_json END,
                     updated_at = excluded.updated_at
                 """,
                 (
@@ -992,6 +1062,15 @@ class Database:
                     cve.vuln_name,
                     cve.description,
                     json.dumps(cve.poc_references),
+                    cve.ssvc_exploitation,
+                    cve.ssvc_automatable,
+                    cve.ssvc_technical_impact,
+                    1 if cve.in_vulncheck_kev else 0,
+                    int(cve.vulncheck_xdb_count or 0),
+                    1 if cve.has_nuclei_template else 0,
+                    cve.nuclei_template_url,
+                    json.dumps(cve.cpes),
+                    json.dumps(cve.affected_products),
                     cve.updated_at or utc_now_iso(),
                 ),
             )
@@ -1016,6 +1095,15 @@ class Database:
             vuln_name=row["vuln_name"] if "vuln_name" in keys else None,
             description=row["description"],
             poc_references=json.loads(row["poc_references_json"] or "[]"),
+            ssvc_exploitation=row["ssvc_exploitation"] if "ssvc_exploitation" in keys else None,
+            ssvc_automatable=row["ssvc_automatable"] if "ssvc_automatable" in keys else None,
+            ssvc_technical_impact=row["ssvc_technical_impact"] if "ssvc_technical_impact" in keys else None,
+            in_vulncheck_kev=bool(row["in_vulncheck_kev"]) if "in_vulncheck_kev" in keys else False,
+            vulncheck_xdb_count=int(row["vulncheck_xdb_count"] or 0) if "vulncheck_xdb_count" in keys else 0,
+            has_nuclei_template=bool(row["has_nuclei_template"]) if "has_nuclei_template" in keys else False,
+            nuclei_template_url=row["nuclei_template_url"] if "nuclei_template_url" in keys else None,
+            cpes=json.loads(row["cpes_json"] or "[]") if "cpes_json" in keys else [],
+            affected_products=json.loads(row["affected_products_json"] or "[]") if "affected_products_json" in keys else [],
             updated_at=row["updated_at"],
         )
 
@@ -2173,16 +2261,137 @@ class Database:
         self.set_meta("org_watch_profile", json.dumps(updated.model_dump()))
         return updated
 
+    # ---- Multi-Client Organization Profiles ----
+
+    @staticmethod
+    def _clean_profile_list(items: list[str] | None) -> list[str]:
+        if not items:
+            return []
+        out: list[str] = []
+        seen: set[str] = set()
+        for item in items:
+            val = str(item or "").strip()
+            if val and val.lower() not in seen:
+                seen.add(val.lower())
+                out.append(val)
+        return out
+
+    @staticmethod
+    def _row_to_client_profile(row: sqlite3.Row) -> ClientProfileOut:
+        return ClientProfileOut(
+            id=row["id"],
+            name=row["name"],
+            description=row["description"] or "",
+            sectors=json.loads(row["sectors_json"] or "[]"),
+            countries=json.loads(row["countries_json"] or "[]"),
+            vendors=json.loads(row["vendors_json"] or "[]"),
+            products=json.loads(row["products_json"] or "[]"),
+            domains=json.loads(row["domains_json"] or "[]"),
+            keywords=json.loads(row["keywords_json"] or "[]"),
+            created_at=row["created_at"],
+            updated_at=row["updated_at"],
+        )
+
+    def list_client_profiles(self) -> list[ClientProfileOut]:
+        with self.connect() as conn:
+            rows = conn.execute("SELECT * FROM client_profiles ORDER BY name ASC").fetchall()
+            return [self._row_to_client_profile(r) for r in rows]
+
+    def get_client_profile(self, profile_id: int) -> ClientProfileOut | None:
+        with self.connect() as conn:
+            row = conn.execute("SELECT * FROM client_profiles WHERE id = ?", (profile_id,)).fetchone()
+            return self._row_to_client_profile(row) if row else None
+
+    def create_client_profile(self, payload: ClientProfileCreate) -> ClientProfileOut:
+        now = utc_now_iso()
+        with self.connect() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO client_profiles
+                (name, description, sectors_json, countries_json, vendors_json,
+                 products_json, domains_json, keywords_json, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    payload.name.strip(),
+                    payload.description.strip(),
+                    json.dumps(self._clean_profile_list(payload.sectors)),
+                    json.dumps(self._clean_profile_list(payload.countries)),
+                    json.dumps(self._clean_profile_list(payload.vendors)),
+                    json.dumps(self._clean_profile_list(payload.products)),
+                    json.dumps([d.lower() for d in self._clean_profile_list(payload.domains)]),
+                    json.dumps(self._clean_profile_list(payload.keywords)),
+                    now,
+                    now,
+                ),
+            )
+            row = conn.execute("SELECT * FROM client_profiles WHERE id = ?", (cur.lastrowid,)).fetchone()
+            assert row is not None
+            return self._row_to_client_profile(row)
+
+    def update_client_profile(self, profile_id: int, payload: ClientProfileUpdate) -> ClientProfileOut | None:
+        existing = self.get_client_profile(profile_id)
+        if not existing:
+            return None
+        now = utc_now_iso()
+        with self.connect() as conn:
+            conn.execute(
+                """
+                UPDATE client_profiles SET
+                    name = ?,
+                    description = ?,
+                    sectors_json = ?,
+                    countries_json = ?,
+                    vendors_json = ?,
+                    products_json = ?,
+                    domains_json = ?,
+                    keywords_json = ?,
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (
+                    payload.name.strip() if payload.name is not None else existing.name,
+                    payload.description.strip() if payload.description is not None else existing.description,
+                    json.dumps(self._clean_profile_list(payload.sectors) if payload.sectors is not None else existing.sectors),
+                    json.dumps(self._clean_profile_list(payload.countries) if payload.countries is not None else existing.countries),
+                    json.dumps(self._clean_profile_list(payload.vendors) if payload.vendors is not None else existing.vendors),
+                    json.dumps(self._clean_profile_list(payload.products) if payload.products is not None else existing.products),
+                    json.dumps(
+                        [d.lower() for d in self._clean_profile_list(payload.domains)]
+                        if payload.domains is not None
+                        else existing.domains
+                    ),
+                    json.dumps(self._clean_profile_list(payload.keywords) if payload.keywords is not None else existing.keywords),
+                    now,
+                    profile_id,
+                ),
+            )
+            row = conn.execute("SELECT * FROM client_profiles WHERE id = ?", (profile_id,)).fetchone()
+            return self._row_to_client_profile(row) if row else None
+
+    def delete_client_profile(self, profile_id: int) -> bool:
+        with self.connect() as conn:
+            cur = conn.execute("DELETE FROM client_profiles WHERE id = ?", (profile_id,))
+            return (cur.rowcount or 0) > 0
+
     # ---- Expiring IOCs (Pyramid of Pain + TTL) ----
 
     @staticmethod
     def _row_to_ioc(row: sqlite3.Row, now_iso: str) -> IOCOut:
+        keys = set(row.keys())
         ioc_type = row["ioc_type"]
         level, label = IOC_PYRAMID_LEVEL.get(ioc_type, (1, "Indicator"))
         raw_status = row["status"]
         expires_at = row["expires_at"]
         is_expired = raw_status == "expired" or (raw_status == "active" and expires_at <= now_iso)
         eff_status = "revoked" if raw_status == "revoked" else ("expired" if is_expired else "active")
+        enrichment_raw = row["enrichment_json"] if "enrichment_json" in keys else "{}"
+        try:
+            enrichment = json.loads(enrichment_raw or "{}")
+            if not isinstance(enrichment, dict):
+                enrichment = {}
+        except Exception:
+            enrichment = {}
         return IOCOut(
             id=row["id"],
             ioc_type=ioc_type,
@@ -2204,7 +2413,32 @@ class Database:
             ttl_days=row["ttl_days"],
             status=eff_status,  # type: ignore[arg-type]
             is_expired=is_expired,
+            enrichment=enrichment,
         )
+
+    def update_ioc_enrichment(self, ioc_id: int, enrichment: dict[str, Any], *, add_tags: list[str] | None = None) -> None:
+        with self.connect() as conn:
+            row = conn.execute("SELECT enrichment_json, tags_json FROM iocs WHERE id = ?", (ioc_id,)).fetchone()
+            if not row:
+                return
+            try:
+                existing = json.loads(row["enrichment_json"] or "{}")
+                if not isinstance(existing, dict):
+                    existing = {}
+            except Exception:
+                existing = {}
+            existing.update(enrichment)
+            if add_tags:
+                tags = sorted(set(json.loads(row["tags_json"] or "[]")) | set(add_tags))
+                conn.execute(
+                    "UPDATE iocs SET enrichment_json = ?, tags_json = ? WHERE id = ?",
+                    (json.dumps(existing), json.dumps(tags), ioc_id),
+                )
+            else:
+                conn.execute(
+                    "UPDATE iocs SET enrichment_json = ? WHERE id = ?",
+                    (json.dumps(existing), ioc_id),
+                )
 
     def upsert_ioc(self, payload: IOCCreate) -> IOCOut:
         now_dt = datetime.now(timezone.utc).replace(microsecond=0)

@@ -58,6 +58,10 @@ jobs:
         continue-on-error: true
         env:
           ASTIC_ABUSECH_AUTH_KEY: ${{ secrets.ASTIC_ABUSECH_AUTH_KEY }}
+          ASTIC_VULNCHECK_API_KEY: ${{ secrets.ASTIC_VULNCHECK_API_KEY }}
+          ASTIC_NVD_API_KEY: ${{ secrets.ASTIC_NVD_API_KEY }}
+          ASTIC_GREYNOISE_API_KEY: ${{ secrets.ASTIC_GREYNOISE_API_KEY }}
+          ASTIC_OTX_API_KEY: ${{ secrets.ASTIC_OTX_API_KEY }}
         run: |
           mkdir -p data
           PYTHONPATH=backend python -c "from astic.database import Database; print('Added default feeds:', Database().reset_default_sources())"

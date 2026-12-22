@@ -209,6 +209,9 @@
           <button id="btn-sources" class="btn btn-secondary" type="button">
             Sources
           </button>
+          <button id="btn-integrations" class="btn btn-secondary" type="button" title="Configure optional free-tier API keys (VulnCheck, NVD, GreyNoise, OTX, abuse.ch) with setup guides">
+            API Keys
+          </button>
           <button
             id="btn-theme-toggle"
             class="theme-toggle-btn desktop-theme-toggle"
@@ -273,7 +276,7 @@
               <label for="filter-maturity">Exploit Maturity</label>
               <select id="filter-maturity">
                 <option value="">Any Maturity</option>
-                <option value="weaponized_kev">Weaponized (CISA KEV)</option>
+                <option value="weaponized_kev">Weaponized (KEV)</option>
                 <option value="active_exploitation">Active Exploitation</option>
                 <option value="poc_available">PoC Observed</option>
                 <option value="unproven">Unproven</option>
@@ -292,6 +295,25 @@
         </aside>
 
         <main class="main-panel">
+          <div class="profile-switcher-bar" id="profile-switcher-bar">
+            <div class="profile-switcher-left">
+              <label class="inline-label" for="profile-select">Client / Org Profile</label>
+              <select id="profile-select" aria-label="Select Client or Organization Profile">
+                <option value="">Global (Unfiltered)</option>
+              </select>
+              <button id="btn-profiles" class="btn btn-secondary btn-sm" type="button" title="Create, edit, import, or export switchable Client / Organization tech-stack profiles">
+                Manage Profiles
+              </button>
+            </div>
+            <div class="profile-switcher-right">
+              <label id="relevant-only-wrap" class="checkbox-inline hidden" for="filter-relevant-only">
+                <input id="filter-relevant-only" type="checkbox" />
+                <span>Matches Profile Only</span>
+              </label>
+              <span id="profile-opsec-hint" class="mono-meta"></span>
+            </div>
+          </div>
+
           <div class="toolbar">
             <div class="search-box">
               <input
@@ -318,6 +340,8 @@
               <label class="inline-label" for="sort-select">Sort</label>
               <select id="sort-select">
                 <option value="priority">Priority Score</option>
+                <option value="combined">Combined (Priority + Relevance)</option>
+                <option value="relevance">Profile Relevance</option>
                 <option value="recent">Most Recent (Updated)</option>
                 <option value="newest">First Published (Newest)</option>
                 <option value="cvss">Highest CVSS</option>
@@ -424,6 +448,10 @@
                     <select id="src-feed-type">
                       <option value="rss">RSS / Atom / RDF</option>
                       <option value="cisa_kev_json">CISA KEV JSON</option>
+                      <option value="k8s_cve_json">Kubernetes Official CVE JSON</option>
+                      <option value="apple_security_html">Apple Security Releases HTML</option>
+                      <option value="broadcom_vmsa_json">VMware / Broadcom VMSA JSON</option>
+                      <option value="redhat_cvrf_json">Red Hat Security Data JSON</option>
                       <option value="ransomware_live_json">Ransomware.live JSON</option>
                       <option value="loldrivers_json">LOLDrivers BYOVD JSON</option>
                       <option value="lolrmm_json">LOLRMM RMM Tools JSON</option>
@@ -1023,6 +1051,9 @@
                     <span>Show Expired</span>
                     <input id="ioc-show-expired" type="checkbox" />
                   </label>
+                  <button id="btn-enrich-iocs" class="btn btn-secondary btn-sm" type="button" title="Run Shodan InternetDB, GreyNoise Community, and AlienVault OTX context enrichment on active IOCs">
+                    Enrich IOCs
+                  </button>
                 </div>
                 <div id="iocs-table-wrap" class="sources-table-wrap"></div>
               </div>
@@ -1030,6 +1061,113 @@
           </div>
         </div>
       </div>
+
+      <!-- Self-Service Integrations & Free-Tier API Keys Modal -->
+      <div id="integrations-modal" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="integrations-modal-title">
+        <div class="modal modal-wide">
+          <div class="modal-header">
+            <div>
+              <h2 id="integrations-modal-title">Integrations &amp; Free-Tier API Keys</h2>
+              <p class="muted-text">
+                Bring your own free-tier API keys to unlock VulnCheck KEV, NIST NVD CPEs, GreyNoise noise filtering, AlienVault OTX pulses, and abuse.ch feeds. Every provider includes step-by-step setup instructions.
+              </p>
+            </div>
+            <button id="btn-close-integrations" class="icon-btn" type="button" aria-label="Close integrations modal">&times;</button>
+          </div>
+          <div class="modal-body">
+            <div id="integrations-opsec-banner" class="scheduler-bar" style="margin-bottom:14px"></div>
+            <div id="integrations-list" class="integrations-grid"></div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Multi-Client Organization Profiles Modal -->
+      <div id="profiles-modal" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="profiles-modal-title">
+        <div class="modal modal-wide">
+          <div class="modal-header">
+            <div>
+              <h2 id="profiles-modal-title">Client &amp; Organization Tech-Stack Profiles</h2>
+              <p class="muted-text" id="profiles-modal-subtitle">
+                Define switchable tech-stack, sector, region, and domain profiles to score "Relevance to Us" alongside global Priority Score.
+              </p>
+            </div>
+            <button id="btn-close-profiles" class="icon-btn" type="button" aria-label="Close profiles modal">&times;</button>
+          </div>
+
+          <div class="modal-body">
+            <div class="scheduler-bar" style="margin-bottom:14px;flex-wrap:wrap;gap:8px">
+              <div class="scheduler-info">
+                <strong id="profiles-storage-label">Profile Storage</strong>
+                <span id="profiles-storage-desc" class="mono-meta"></span>
+              </div>
+              <div class="scheduler-actions">
+                <button id="btn-export-profiles" class="btn btn-secondary btn-sm" type="button">Export JSON</button>
+                <label class="btn btn-secondary btn-sm" for="profiles-import-file" style="cursor:pointer">Import JSON</label>
+                <input id="profiles-import-file" type="file" accept="application/json,.json" class="hidden" />
+              </div>
+            </div>
+
+            <div class="sources-layout">
+              <form id="profile-form" class="source-form">
+                <h3 id="profile-form-title">Create Client / Org Profile</h3>
+                <input type="hidden" id="cp-id" value="" />
+
+                <div class="field-group">
+                  <label for="cp-name">Profile Name</label>
+                  <input id="cp-name" type="text" required placeholder="e.g. Acme Corp — Healthcare / AWS" />
+                </div>
+
+                <div class="field-group">
+                  <label for="cp-desc">Description (optional)</label>
+                  <input id="cp-desc" type="text" placeholder="Primary cloud + edge stack for US clinics" />
+                </div>
+
+                <div class="field-group">
+                  <label for="cp-vendors">Tech-Stack Vendors (comma-separated)</label>
+                  <input id="cp-vendors" type="text" placeholder="Microsoft, Fortinet, Okta, AWS, VMware, Chrome" />
+                </div>
+
+                <div class="field-group">
+                  <label for="cp-products">Specific Products / CPE Keywords (comma-separated)</label>
+                  <input id="cp-products" type="text" placeholder="FortiOS, Exchange, ESXi, Kubernetes, GitLab, Ivanti Connect Secure" />
+                </div>
+
+                <div class="form-row-2">
+                  <div class="field-group">
+                    <label for="cp-sectors">Industry Sectors</label>
+                    <input id="cp-sectors" type="text" placeholder="Healthcare, Financial, Technology" />
+                  </div>
+                  <div class="field-group">
+                    <label for="cp-countries">Countries / Regions</label>
+                    <input id="cp-countries" type="text" placeholder="United States, Canada, UK" />
+                  </div>
+                </div>
+
+                <div class="form-row-2">
+                  <div class="field-group">
+                    <label for="cp-domains">Watched Domains</label>
+                    <input id="cp-domains" type="text" placeholder="acme.com, acmehealth.org" />
+                  </div>
+                  <div class="field-group">
+                    <label for="cp-keywords">Custom Keywords</label>
+                    <input id="cp-keywords" type="text" placeholder="Okta SSO, Snowflake, SharePoint" />
+                  </div>
+                </div>
+
+                <div class="form-actions">
+                  <button id="btn-save-profile" class="btn btn-primary" type="submit">Save Profile</button>
+                  <button id="btn-cancel-profile-edit" class="btn btn-ghost hidden" type="button">Cancel Edit</button>
+                </div>
+              </form>
+
+              <div class="sources-list-pane">
+                <div id="profiles-list-wrap" class="sources-table-wrap"></div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+
       <!-- CISA KEV Catalog & Additions Modal -->
       <div id="kev-modal" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-label="CISA KEV Catalog">
         <div class="modal modal-wide">
