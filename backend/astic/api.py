@@ -802,6 +802,14 @@ def create_app(
     ) -> dict[str, Any]:
         return db.get_kev_catalog(sort=sort, limit=limit)
 
+    @app.get("/api/threat-actors")
+    def list_threat_actors(
+        search: str | None = None,
+        limit: int = Query(default=200, ge=1, le=1000),
+        _auth: tuple[UserOut | None, SessionOut | None] = Depends(require_session),
+    ) -> list[dict[str, Any]]:
+        return [p.model_dump() for p in db.list_threat_actors(search=search, limit=limit)]
+
     # ---- Briefings & Scheduled Digests ----
 
     @app.post("/api/briefing", response_model=BriefingOut)

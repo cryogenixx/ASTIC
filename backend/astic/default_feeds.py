@@ -190,6 +190,15 @@ DEFAULT_FEEDS: list[dict[str, Any]] = [
     },
     # Supply Chain & OSS Security
     {
+        "name": "JFrog Security Research",
+        "url": "https://research.jfrog.com/post/",
+        "category": "supply_chain",
+        "feed_type": "rss",
+        "trust_weight": 1.45,
+        "poll_interval_minutes": 180,
+        "tags": ["jfrog", "supply-chain", "npm", "pypi", "ai-security", "malicious-packages"],
+    },
+    {
         "name": "GitHub Security Blog",
         "url": "https://github.blog/security/feed/",
         "category": "supply_chain",
@@ -206,6 +215,42 @@ DEFAULT_FEEDS: list[dict[str, Any]] = [
         "trust_weight": 1.3,
         "poll_interval_minutes": 180,
         "tags": ["npm", "pypi", "supply-chain"],
+    },
+    {
+        "name": "Datadog Security Labs",
+        "url": "https://securitylabs.datadoghq.com/rss/feed.xml",
+        "category": "supply_chain",
+        "feed_type": "rss",
+        "trust_weight": 1.4,
+        "poll_interval_minutes": 180,
+        "tags": ["datadog", "cloud", "supply-chain", "emerging-threats"],
+    },
+    {
+        "name": "Snyk Security Research Blog",
+        "url": "https://snyk.io/blog/feed/",
+        "category": "supply_chain",
+        "feed_type": "rss",
+        "trust_weight": 1.3,
+        "poll_interval_minutes": 180,
+        "tags": ["snyk", "oss", "npm", "pypi", "supply-chain"],
+    },
+    {
+        "name": "Sonatype Supply Chain Security",
+        "url": "https://www.sonatype.com/blog/rss.xml",
+        "category": "supply_chain",
+        "feed_type": "rss",
+        "trust_weight": 1.3,
+        "poll_interval_minutes": 180,
+        "tags": ["sonatype", "oss", "maven", "npm", "pypi", "supply-chain"],
+    },
+    {
+        "name": "Check Point Research",
+        "url": "https://research.checkpoint.com/feed/",
+        "category": "adversary_campaign",
+        "feed_type": "rss",
+        "trust_weight": 1.4,
+        "poll_interval_minutes": 180,
+        "tags": ["checkpoint", "apt", "malware", "campaigns"],
     },
     # Tradecraft & Reference Lists (RMM, BYOVD, LOLBins, DFIR)
     {

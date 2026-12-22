@@ -859,10 +859,20 @@ function renderClusters() {
       const matLabel = MATURITY_LABELS[c.exploit_maturity] || c.exploit_maturity;
       const cats = (c.categories || []).map((k) => CATEGORY_LABELS[k] || k).join(" · ");
 
+      const mitreById = Object.fromEntries((c.mitre_details || []).map((m) => [m.id, m]));
+      const actorByName = Object.fromEntries((c.actor_profiles || []).map((p) => [p.name, p]));
       const pills = [
         ...(c.cves || []).slice(0, 4).map((id) => `<span class="pill pill-cve">${escapeHtml(id)}</span>`),
-        ...(c.mitre_techniques || []).slice(0, 3).map((t) => `<span class="pill pill-mitre">${escapeHtml(t)}</span>`),
-        ...(c.threat_actors || []).slice(0, 2).map((a) => `<span class="pill pill-actor">${escapeHtml(a)}</span>`),
+        ...(c.mitre_techniques || []).slice(0, 3).map((t) => {
+          const md = mitreById[t];
+          const tip = md ? `${md.id} — ${md.name} (${(md.tactics || []).join(", ")})` : t;
+          return `<span class="pill pill-mitre" title="${escapeHtml(tip)}">${escapeHtml(t)}</span>`;
+        }),
+        ...(c.threat_actors || []).slice(0, 2).map((a) => {
+          const ap = actorByName[a];
+          const tip = ap && ap.country ? `${a} · ${ap.country}${ap.motivation ? ` · ${ap.motivation}` : ""} (ETDA Threat Group Card)` : `${a} (ETDA Threat Group Card)`;
+          return `<span class="pill pill-actor" title="${escapeHtml(tip)}">${escapeHtml(a)}</span>`;
+        }),
         ...(c.vendors || []).slice(0, 3).map((v) => `<span class="pill">${escapeHtml(v)}</span>`),
       ].join("");
 
@@ -1005,6 +1015,85 @@ async function openClusterDrawer(clusterId) {
     )
     .join("");
 
+  const mitreSourceLabel = {
+    explicit: "Explicit",
+    inferred: "Behavioral",
+    actor_profile: "Actor TTP",
+  };
+  const mitreDetails = cluster.mitre_details && cluster.mitre_details.length
+    ? cluster.mitre_details
+    : (cluster.mitre_techniques || []).map((id) => ({
+        id,
+        name: `ATT&CK ${id}`,
+        tactics: ["Enterprise ATT&CK"],
+        url: `https://attack.mitre.org/techniques/${id.replace(".", "/")}/`,
+        source: "explicit",
+      }));
+  const mitreSection = mitreDetails.length
+    ? `
+      <section>
+        <h3 class="drawer-section-title">MITRE ATT&amp;CK Mapping (${mitreDetails.length})</h3>
+        <div class="mitre-grid">
+          ${mitreDetails
+            .map(
+              (m) => `
+              <a class="mitre-card" href="${escapeHtml(m.url)}" target="_blank" rel="noopener noreferrer">
+                <div class="mitre-card-head">
+                  <span class="pill pill-mitre">${escapeHtml(m.id)}</span>
+                  <span class="mitre-source-tag">${escapeHtml(mitreSourceLabel[m.source] || m.source || "Mapped")}</span>
+                </div>
+                <div class="mitre-card-name">${escapeHtml(m.name)}</div>
+                <div class="mono-meta">${escapeHtml((m.tactics || []).join(" · "))}</div>
+              </a>`
+            )
+            .join("")}
+        </div>
+      </section>`
+    : "";
+
+  const actorProfiles = cluster.actor_profiles && cluster.actor_profiles.length ? cluster.actor_profiles : [];
+  const actorSection = actorProfiles.length
+    ? `
+      <section>
+        <h3 class="drawer-section-title">Threat Actor Intelligence — ETDA Threat Group Cards (${actorProfiles.length})</h3>
+        <div class="etda-actor-list">
+          ${actorProfiles
+            .map((p) => {
+              const metaBits = [
+                p.country ? `<span>Origin: <strong>${escapeHtml(p.country)}</strong></span>` : "",
+                p.motivation ? `<span>Motivation: <strong>${escapeHtml(p.motivation)}</strong></span>` : "",
+                p.first_seen ? `<span>Active since: <strong>${escapeHtml(p.first_seen)}</strong></span>` : "",
+              ].filter(Boolean);
+              const aliasesHtml = (p.aliases || []).length
+                ? `<div class="mono-meta">Aliases: ${escapeHtml(p.aliases.slice(0, 6).join(", "))}</div>`
+                : "";
+              const sectorsHtml = (p.target_sectors || []).length
+                ? `<div class="entity-row">${p.target_sectors.slice(0, 6).map((s) => `<span class="pill">${escapeHtml(s)}</span>`).join("")}</div>`
+                : "";
+              const toolsHtml = (p.tools || []).length
+                ? `<div class="mono-meta">Known tools: ${escapeHtml(p.tools.slice(0, 6).join(", "))}</div>`
+                : "";
+              return `
+                <div class="etda-actor-card">
+                  <div class="etda-actor-head">
+                    <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+                      <span class="pill pill-actor">${escapeHtml(p.name)}</span>
+                      <span class="mono-meta">${escapeHtml(p.source || "ETDA Threat Group Cards")}</span>
+                    </div>
+                    ${p.etda_url ? `<a class="btn btn-secondary btn-sm" href="${escapeHtml(p.etda_url)}" target="_blank" rel="noopener noreferrer">ETDA Card ↗</a>` : ""}
+                  </div>
+                  ${metaBits.length ? `<div class="etda-actor-meta">${metaBits.join("")}</div>` : ""}
+                  ${aliasesHtml}
+                  ${p.description ? `<p class="etda-actor-desc">${escapeHtml(p.description)}</p>` : ""}
+                  ${sectorsHtml}
+                  ${toolsHtml}
+                </div>`;
+            })
+            .join("")}
+        </div>
+      </section>`
+    : "";
+
   $("drawer-body").innerHTML = `
     <div>
       <div class="cluster-kicker" style="margin-bottom:8px">
@@ -1031,6 +1120,8 @@ async function openClusterDrawer(clusterId) {
     <div id="drawer-cql-slot"></div>
 
     ${cveSection}
+    ${mitreSection}
+    ${actorSection}
 
     <section>
       <h3 class="drawer-section-title">Corroborated Source Coverage (${cluster.article_count})</h3>

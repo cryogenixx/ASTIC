@@ -142,6 +142,29 @@ class ArticleOut(BaseModel):
     cluster_id: int | None = None
 
 
+class MitreTechniqueOut(BaseModel):
+    id: str
+    name: str
+    tactics: list[str] = Field(default_factory=list)
+    url: str
+    source: str = "explicit"
+
+
+class ThreatActorProfileOut(BaseModel):
+    name: str
+    aliases: list[str] = Field(default_factory=list)
+    country: str | None = None
+    motivation: str | None = None
+    first_seen: str | None = None
+    target_sectors: list[str] = Field(default_factory=list)
+    target_countries: list[str] = Field(default_factory=list)
+    tools: list[str] = Field(default_factory=list)
+    mitre_techniques: list[str] = Field(default_factory=list)
+    description: str = ""
+    etda_url: str
+    source: str = "ETDA Threat Group Cards"
+
+
 class ClusterOut(BaseModel):
     id: int
     cluster_key: str
@@ -153,7 +176,9 @@ class ClusterOut(BaseModel):
     cves: list[str] = Field(default_factory=list)
     cve_details: list[CveEnrichment] = Field(default_factory=list)
     mitre_techniques: list[str] = Field(default_factory=list)
+    mitre_details: list[MitreTechniqueOut] = Field(default_factory=list)
     threat_actors: list[str] = Field(default_factory=list)
+    actor_profiles: list[ThreatActorProfileOut] = Field(default_factory=list)
     vendors: list[str] = Field(default_factory=list)
     max_cvss: float | None = None
     max_epss: float | None = None

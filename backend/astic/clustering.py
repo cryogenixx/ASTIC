@@ -583,17 +583,38 @@ def rebuild_clusters(db: Database, *, window_days: int | None = None) -> int:
     all_cve_ids = sorted({c for c_list in effective_cves for c in c_list})
     cves_map: dict[str, CveEnrichment] = db.get_cves_map(all_cve_ids)
 
+    # Load ETDA Threat Group Cards catalog for actor alias resolution & TTP cross-enrichment
+    from .mitre_attack import infer_mitre_techniques
+    from .threat_actors import build_actor_matcher, match_etda_actors_in_text
+
+    stored_actors = [p.model_dump() for p in db.list_threat_actors(limit=1000)]
+    actor_matcher = build_actor_matcher(stored_actors)
+    actor_profile_by_name = {p["name"]: p for p in stored_actors}
+
     # Strict single-CVE anchoring: any post mentioning >=2 CVEs is treated as a multi-CVE roundup/combined advisory
     # so it never glues separate single-CVE clusters together (e.g. NemesIIS vs IIS2Bleed vs HTTP.sys).
     is_multi_cve = [len(c_list) >= 2 for c_list in effective_cves]
     focused_cves = [set(c_list) if len(c_list) == 1 else set() for c_list in effective_cves]
     cve_years = [{y for cid in c_list if (y := cve_year(cid)) is not None} for c_list in effective_cves]
     named_vulns = [{v.lower() for v in extract_named_vulnerabilities(a.title, a.summary)} for a in articles]
-    # Re-extract clean vendors from title+summary (strips publisher attribution like "Cisco Talos" on cached articles)
-    clean_vendors = [
-        extract_entities(a.title, a.summary, "", source_category=a.source_category).vendors
-        for a in articles
-    ]
+
+    # Re-extract clean vendors, behavioral MITRE ATT&CK TTPs, and ETDA threat actors (cleans cached legacy rows too)
+    clean_vendors: list[list[str]] = []
+    enriched_actors: list[list[str]] = []
+    enriched_mitre: list[list[str]] = []
+    for a in articles:
+        ent = extract_entities(a.title, a.summary, "", source_category=a.source_category)
+        clean_vendors.append(ent.vendors)
+
+        # Merge stored actors + newly matched ETDA canonical actors (resolving aliases)
+        etda_hits = match_etda_actors_in_text(f"{a.title} {a.summary}", actor_matcher, limit=5)
+        actor_names = list(dict.fromkeys([*a.threat_actors, *ent.threat_actors, *(h["name"] for h in etda_hits)]))
+        enriched_actors.append(actor_names[:5])
+
+        # Merge explicit + behavioral MITRE ATT&CK techniques
+        exp_t, inf_t = infer_mitre_techniques(a.title, a.summary, a.attack_vectors or ent.attack_vectors, max_inferred=4)
+        mitre_ids = list(dict.fromkeys([*a.mitre_techniques, *exp_t, *inf_t]))
+        enriched_mitre.append(mitre_ids[:6])
 
     uf = _UnionFind(
         n,
@@ -621,7 +642,7 @@ def rebuild_clusters(db: Database, *, window_days: int | None = None) -> int:
     sim_threshold = settings.tfidf_similarity_threshold
     for i in range(n):
         vec_i = _specific_vectors(articles[i])
-        actors_i = set(articles[i].threat_actors)
+        actors_i = set(enriched_actors[i])
         vendors_i = set(clean_vendors[i])
         cves_i = set(effective_cves[i])
         names_i = named_vulns[i]
@@ -677,7 +698,7 @@ def rebuild_clusters(db: Database, *, window_days: int | None = None) -> int:
             cos = _cosine(tfidf_vecs[i], tfidf_vecs[j])
             vec_j = _specific_vectors(articles[j])
             shared_vectors = vec_i & vec_j
-            shared_actors = actors_i & set(articles[j].threat_actors)
+            shared_actors = actors_i & set(enriched_actors[j])
             shared_vendors = vendors_i & set(clean_vendors[j])
 
             # Same threat actor + same specific attack vector within 7 days
@@ -712,14 +733,31 @@ def rebuild_clusters(db: Database, *, window_days: int | None = None) -> int:
         members: list[ArticleOut],
         member_cves: list[str],
         member_vendors: list[str],
+        member_actors: list[str],
+        member_mitre: list[str],
         reasons_set: set[str],
     ) -> tuple[dict[str, Any], set[int]]:
         members.sort(key=lambda a: a.published_at, reverse=True)
         cves = sort_cves_newest_first(member_cves)
-        mitre = sorted({t for m in members for t in m.mitre_techniques})
-        actors = sorted({ac for m in members for ac in m.threat_actors})
+        actors = sorted(set(member_actors))
         vendors = sorted(set(member_vendors))
         categories = sorted({m.source_category for m in members})
+
+        # Deduplicate ATT&CK techniques and cross-enrich from ETDA actor profiles when sparse
+        mitre_list = list(dict.fromkeys(member_mitre))
+        if actors and len(mitre_list) < 4:
+            for ac_name in actors:
+                prof = actor_profile_by_name.get(ac_name)
+                if not prof:
+                    continue
+                for tid in prof.get("mitre_techniques", []):
+                    if tid not in mitre_list:
+                        mitre_list.append(tid)
+                    if len(mitre_list) >= 6:
+                        break
+                if len(mitre_list) >= 6:
+                    break
+        mitre = mitre_list[:8]
 
         vec_counts: Counter[str] = Counter()
         for m in members:
@@ -832,7 +870,11 @@ def rebuild_clusters(db: Database, *, window_days: int | None = None) -> int:
         members = [articles[idx] for idx in member_indices]
         member_cves = [c for idx in member_indices for c in effective_cves[idx]]
         member_vendors = [v for idx in member_indices for v in clean_vendors[idx]]
-        rec, src_set = _build_record(members, member_cves, member_vendors, uf.reasons.get(root, set()))
+        member_actors = [ac for idx in member_indices for ac in enriched_actors[idx]]
+        member_mitre = [t for idx in member_indices for t in enriched_mitre[idx]]
+        rec, src_set = _build_record(
+            members, member_cves, member_vendors, member_actors, member_mitre, uf.reasons.get(root, set())
+        )
         cluster_records.append(rec)
         cluster_source_sets.append(src_set)
 
@@ -872,10 +914,17 @@ def rebuild_clusters(db: Database, *, window_days: int | None = None) -> int:
                 max_year_gap=max_year_gap,
                 max_age_years=max_age_years,
             )
-            batch_vendors = extract_entities(
+            batch_ent = extract_entities(
                 batch_art.title, batch_art.summary, "", source_category=batch_art.source_category
-            ).vendors
-            rec, src_set = _build_record([batch_art], batch_filtered, batch_vendors, set())
+            )
+            rec, src_set = _build_record(
+                [batch_art],
+                batch_filtered,
+                batch_ent.vendors,
+                batch_ent.threat_actors,
+                batch_ent.mitre_techniques,
+                set(),
+            )
             cluster_records.append(rec)
             cluster_source_sets.append(src_set)
 

@@ -460,9 +460,6 @@ def extract_entities(
         max_age_years=max_cve_age_years,
     )
 
-    # MITRE ATT&CK techniques
-    mitre = sorted({m.upper() for m in MITRE_PATTERN.findall(combined)})
-
     # Attack vectors (use title + summary so feed host URLs don't skew vectors)
     text_only = f" {title} {summary} ".lower()
     vectors: list[str] = []
@@ -483,6 +480,12 @@ def extract_entities(
             "news": "General Threat Intelligence",
         }
         vectors.append(fallback_map.get(source_category, "General Threat Intelligence"))
+
+    # MITRE ATT&CK techniques (explicit T1xxx IDs + high-confidence behavioral inference)
+    from .mitre_attack import infer_mitre_techniques
+
+    explicit_mitre, inferred_mitre = infer_mitre_techniques(title, summary, vectors, max_inferred=4)
+    mitre = list(dict.fromkeys([*explicit_mitre, *inferred_mitre]))
 
     # Vendors — match title + summary ONLY (never URL) and strip publisher attribution
     vendor_text = f" {PUBLISHER_ATTRIBUTION_RE.sub(' ', f'{title} {summary}').lower()} "

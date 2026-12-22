@@ -79,18 +79,128 @@ def _parse_datetime(raw: str | None) -> str:
         return dt.astimezone(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
     except Exception:
         pass
-    # Try simple YYYY-MM-DD
-    try:
-        dt = datetime.strptime(value[:10], "%Y-%m-%d").replace(tzinfo=timezone.utc)
-        return dt.isoformat().replace("+00:00", "Z")
-    except Exception:
-        return utc_now_iso()
+    # Try simple YYYY-MM-DD or common human-readable dates (e.g. '21 Dec, 2026', 'Dec 21, 2026')
+    for fmt in ("%Y-%m-%d", "%d %b, %Y", "%d %b %Y", "%b %d, %Y", "%B %d, %Y", "%d %B %Y"):
+        try:
+            dt = datetime.strptime(value[:32].strip(), fmt).replace(tzinfo=timezone.utc)
+            return dt.isoformat().replace("+00:00", "Z")
+        except Exception:
+            continue
+    return utc_now_iso()
 
 
-def parse_xml_feed(xml_bytes: bytes, max_items: int | None = None) -> tuple[str | None, list[dict[str, str]]]:
-    """Parse RSS 2.0, Atom 1.0, or RDF/RSS 1.0 XML into normalized entries."""
+def parse_html_research_feed(
+    html_bytes: bytes,
+    *,
+    base_url: str = "",
+    max_items: int | None = None,
+) -> tuple[str | None, list[dict[str, str]]]:
+    """Fallback HTML extractor for security research index pages (e.g. research.jfrog.com/post/)."""
+    import re
+    from urllib.parse import urljoin
+
     limit = max_items or settings.max_items_per_feed
-    root = ET.fromstring(xml_bytes)
+    text = html_bytes.decode("utf-8", errors="replace")
+
+    title_m = re.search(r"<title[^>]*>(.*?)</title>", text, re.IGNORECASE | re.DOTALL)
+    feed_title = clean_html(title_m.group(1)) if title_m else None
+
+    date_re = re.compile(
+        r"\b(\d{4}-\d{2}-\d{2}|\d{1,2}\s+[A-Z][a-z]{2,8},?\s+\d{4}|[A-Z][a-z]{2,8}\s+\d{1,2},?\s+\d{4})\b"
+    )
+    entries: list[dict[str, str]] = []
+    seen_urls: set[str] = set()
+
+    # Pass 1: Look for <article>...</article> blocks or card containers with post links
+    blocks = re.findall(r"<article\b[^>]*>(.*?)</article>", text, re.IGNORECASE | re.DOTALL)
+    if not blocks:
+        # Generic link+context fallback for static sites like research.jfrog.com/post/
+        for m in re.finditer(
+            r'<a\b[^>]*href=["\']([^"\']+/post/[^"\'#?]+/?)["\'][^>]*>(.*?)</a>',
+            text,
+            re.IGNORECASE | re.DOTALL,
+        ):
+            href, inner = m.group(1).strip(), m.group(2)
+            if "/post/page/" in href or href.rstrip("/").endswith("/post"):
+                continue
+            full_url = urljoin(base_url, href) if base_url else href
+            if full_url in seen_urls:
+                continue
+            window = text[m.start() : min(len(text), m.end() + 700)]
+            h_m = re.search(r"<h[1-4][^>]*>(.*?)</h[1-4]>", inner + window[:350], re.IGNORECASE | re.DOTALL)
+            item_title = clean_html(h_m.group(1)) if h_m else clean_html(inner)
+            if len(item_title) < 12:
+                continue
+            p_m = re.search(r"<p[^>]*>(.*?)</p>", window, re.IGNORECASE | re.DOTALL)
+            summary = clean_html(p_m.group(1)) if p_m else ""
+            d_m = date_re.search(clean_html(window))
+            pub_iso = _parse_datetime(d_m.group(1)) if d_m else utc_now_iso()
+            seen_urls.add(full_url)
+            entries.append(
+                {
+                    "external_id": full_url,
+                    "title": item_title[:240],
+                    "url": full_url,
+                    "summary": summary[:1600],
+                    "published_at": pub_iso,
+                }
+            )
+            if len(entries) >= limit:
+                break
+        return feed_title, entries
+
+    for block in blocks:
+        link_m = re.search(r'<a\b[^>]*href=["\']([^"\']+)["\'][^>]*>(.*?)</a>', block, re.IGNORECASE | re.DOTALL)
+        if not link_m:
+            continue
+        href = link_m.group(1).strip()
+        if "/page/" in href:
+            continue
+        full_url = urljoin(base_url, href) if base_url else href
+        if full_url in seen_urls:
+            continue
+        h_m = re.search(r"<h[1-4][^>]*>(.*?)</h[1-4]>", block, re.IGNORECASE | re.DOTALL)
+        item_title = clean_html(h_m.group(1)) if h_m else clean_html(link_m.group(2))
+        if len(item_title) < 8:
+            continue
+        p_m = re.search(r"<p[^>]*>(.*?)</p>", block, re.IGNORECASE | re.DOTALL)
+        summary = clean_html(p_m.group(1)) if p_m else clean_html(block)
+        t_m = re.search(r'datetime=["\']([^"\']+)["\']', block, re.IGNORECASE)
+        d_m = date_re.search(clean_html(block))
+        pub_raw = t_m.group(1) if t_m else (d_m.group(1) if d_m else "")
+        seen_urls.add(full_url)
+        entries.append(
+            {
+                "external_id": full_url,
+                "title": item_title[:240],
+                "url": full_url,
+                "summary": summary[:1600],
+                "published_at": _parse_datetime(pub_raw),
+            }
+        )
+        if len(entries) >= limit:
+            break
+
+    return feed_title, entries
+
+
+def parse_xml_feed(
+    xml_bytes: bytes,
+    max_items: int | None = None,
+    *,
+    base_url: str = "",
+) -> tuple[str | None, list[dict[str, str]]]:
+    """Parse RSS 2.0, Atom 1.0, or RDF/RSS 1.0 XML (with HTML research-index fallback) into normalized entries."""
+    limit = max_items or settings.max_items_per_feed
+    head = xml_bytes[:400].lstrip().lower()
+    if head.startswith(b"<!doctype html") or head.startswith(b"<html"):
+        return parse_html_research_feed(xml_bytes, base_url=base_url, max_items=limit)
+    try:
+        root = ET.fromstring(xml_bytes)
+    except ET.ParseError:
+        if b"<html" in xml_bytes[:2000].lower() or b"<article" in xml_bytes[:8000].lower():
+            return parse_html_research_feed(xml_bytes, base_url=base_url, max_items=limit)
+        raise
     root_name = _local_name(root.tag)
 
     feed_title: str | None = None
@@ -347,7 +457,7 @@ def test_feed(url: str, feed_type: str = "rss") -> FeedTestResponse:
             samples = [f"[url] {i.value[:70]}" for i in iocs[:4]]
             count = len(iocs)
         else:
-            title, entries = parse_xml_feed(resp.data, max_items=5)
+            title, entries = parse_xml_feed(resp.data, max_items=5, base_url=url)
             samples = [e["title"] for e in entries[:4]]
             count = len(entries)
         return FeedTestResponse(
@@ -406,7 +516,7 @@ def _fetch_single_source(
         if ft == "text_url_list":
             _, entries, iocs = parse_text_url_list(resp.data, source_name=source.name, source_url=source.url)
             return source, entries, None, iocs, [], None
-        _, entries = parse_xml_feed(resp.data)
+        _, entries = parse_xml_feed(resp.data, base_url=source.url)
         return source, entries, None, [], [], None
     except Exception as exc:
         return source, [], None, [], [], str(exc)
@@ -517,6 +627,21 @@ def ingest_sources(
             kev_catalog=kev_catalog,
             signals_by_cve=signals_by_cve,
         )
+
+    if enrich:
+        from .threat_actors import sync_etda_threat_actors
+
+        last_etda = db.get_meta("etda_last_sync_at")
+        should_sync_etda = True
+        if last_etda:
+            try:
+                last_dt = datetime.fromisoformat(last_etda.replace("Z", "+00:00"))
+                if (datetime.now(timezone.utc) - last_dt).total_seconds() < 86400:
+                    should_sync_etda = False
+            except Exception:
+                pass
+        if should_sync_etda:
+            sync_etda_threat_actors(db, http=pool)
 
     clusters_built = 0
     if recluster:

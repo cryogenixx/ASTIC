@@ -25,6 +25,7 @@ from .models import (
     IOCOut,
     IOC_DEFAULT_TTL_DAYS,
     IOC_PYRAMID_LEVEL,
+    MitreTechniqueOut,
     OrgWatchProfileOut,
     OrgWatchProfileUpdate,
     RansomwareVictimCreate,
@@ -34,6 +35,7 @@ from .models import (
     SourceOut,
     SourceUpdate,
     StatsOut,
+    ThreatActorProfileOut,
     UserOut,
 )
 
@@ -329,6 +331,22 @@ CREATE TABLE IF NOT EXISTS exposure_mentions (
     tags_json TEXT NOT NULL DEFAULT '[]'
 );
 
+CREATE TABLE IF NOT EXISTS threat_actors (
+    name TEXT PRIMARY KEY,
+    aliases_json TEXT NOT NULL DEFAULT '[]',
+    country TEXT,
+    motivation TEXT,
+    first_seen TEXT,
+    target_sectors_json TEXT NOT NULL DEFAULT '[]',
+    target_countries_json TEXT NOT NULL DEFAULT '[]',
+    tools_json TEXT NOT NULL DEFAULT '[]',
+    mitre_techniques_json TEXT NOT NULL DEFAULT '[]',
+    description TEXT NOT NULL DEFAULT '',
+    etda_url TEXT NOT NULL DEFAULT '',
+    source TEXT NOT NULL DEFAULT 'ETDA Threat Group Cards',
+    updated_at TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS metadata (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
@@ -345,6 +363,8 @@ CREATE INDEX IF NOT EXISTS idx_iocs_cluster ON iocs(cluster_id);
 CREATE INDEX IF NOT EXISTS idx_ransomware_discovered ON ransomware_victims(discovered_at DESC);
 CREATE INDEX IF NOT EXISTS idx_exposures_observed ON exposure_mentions(status, observed_at DESC);
 """
+
+CURATED_FEED_PACK_VERSION = "2026-12-22-supply-chain-etda"
 
 
 class Database:
@@ -410,8 +430,72 @@ class Database:
                     "INSERT OR REPLACE INTO metadata (key, value) VALUES ('defaults_seeded', ?)",
                     (now,),
                 )
+                conn.execute(
+                    "INSERT OR REPLACE INTO metadata (key, value) VALUES ('feed_pack_version', ?)",
+                    (CURATED_FEED_PACK_VERSION,),
+                )
             else:
                 self._migrate_retired_abusech_sources(conn)
+                pack_row = conn.execute(
+                    "SELECT value FROM metadata WHERE key = 'feed_pack_version'"
+                ).fetchone()
+                if not pack_row or pack_row["value"] != CURATED_FEED_PACK_VERSION:
+                    now = utc_now_iso()
+                    for feed in DEFAULT_FEEDS:
+                        enabled_val = 1 if self._default_feed_enabled(feed) else 0
+                        conn.execute(
+                            """
+                            INSERT OR IGNORE INTO sources
+                            (name, url, category, feed_type, enabled, trust_weight, poll_interval_minutes, tags_json, created_at)
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            (
+                                feed["name"],
+                                feed["url"],
+                                feed["category"],
+                                feed["feed_type"],
+                                enabled_val,
+                                feed["trust_weight"],
+                                feed["poll_interval_minutes"],
+                                json.dumps(feed.get("tags", [])),
+                                now,
+                            ),
+                        )
+                    conn.execute(
+                        "INSERT OR REPLACE INTO metadata (key, value) VALUES ('feed_pack_version', ?)",
+                        (CURATED_FEED_PACK_VERSION,),
+                    )
+
+            actor_count = conn.execute("SELECT COUNT(*) FROM threat_actors").fetchone()[0]
+            if actor_count == 0:
+                from .threat_actors import CURATED_ETDA_ACTORS
+
+                now = utc_now_iso()
+                for prof in CURATED_ETDA_ACTORS:
+                    conn.execute(
+                        """
+                        INSERT OR IGNORE INTO threat_actors
+                        (name, aliases_json, country, motivation, first_seen, target_sectors_json,
+                         target_countries_json, tools_json, mitre_techniques_json, description,
+                         etda_url, source, updated_at)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            prof["name"],
+                            json.dumps(prof.get("aliases", [])),
+                            prof.get("country"),
+                            prof.get("motivation"),
+                            prof.get("first_seen"),
+                            json.dumps(prof.get("target_sectors", [])),
+                            json.dumps(prof.get("target_countries", [])),
+                            json.dumps(prof.get("tools", [])),
+                            json.dumps(prof.get("mitre_techniques", [])),
+                            prof.get("description", ""),
+                            prof.get("etda_url", ""),
+                            prof.get("source", "ETDA Threat Group Cards"),
+                            now,
+                        ),
+                    )
 
     @staticmethod
     def _has_abusech_auth_key() -> bool:
@@ -1142,10 +1226,50 @@ class Database:
                         if art.cluster_id is not None:
                             articles_by_cluster[art.cluster_id].append(art)
 
+        from .mitre_attack import MITRE_ID_RE, build_mitre_details
+        from .threat_actors import etda_card_url
+
+        all_actor_names: set[str] = set()
+        for r in rows:
+            for ac in json.loads(r["threat_actors_json"] or "[]"):
+                if ac:
+                    all_actor_names.add(str(ac))
+        actor_map = self.get_threat_actors_map(list(all_actor_names)) if all_actor_names else {}
+
         result: list[ClusterOut] = []
         for r in rows:
             cve_list = json.loads(r["cves_json"] or "[]")
             cve_details = [cves_map[c] for c in cve_list if c in cves_map]
+            mitre_list = json.loads(r["mitre_techniques_json"] or "[]")
+            actor_list = json.loads(r["threat_actors_json"] or "[]")
+            cluster_articles = articles_by_cluster.get(r["id"], [])
+
+            explicit_mitre: set[str] = set()
+            for art in cluster_articles:
+                explicit_mitre.update(m.upper() for m in MITRE_ID_RE.findall(f"{art.title} {art.summary}"))
+
+            actor_profiles: list[ThreatActorProfileOut] = []
+            actor_mitre_set: set[str] = set()
+            for ac_name in actor_list:
+                prof = actor_map.get(ac_name.lower())
+                if prof is None:
+                    prof = ThreatActorProfileOut(
+                        name=ac_name,
+                        etda_url=etda_card_url(ac_name),
+                        source="ETDA Threat Group Cards",
+                    )
+                actor_profiles.append(prof)
+                actor_mitre_set.update(t.upper() for t in prof.mitre_techniques)
+
+            mitre_details = [
+                MitreTechniqueOut(**d)
+                for d in build_mitre_details(
+                    mitre_list,
+                    explicit_ids=explicit_mitre,
+                    actor_ids=actor_mitre_set - explicit_mitre,
+                )
+            ]
+
             result.append(
                 ClusterOut(
                     id=r["id"],
@@ -1157,8 +1281,10 @@ class Database:
                     categories=json.loads(r["categories_json"] or "[]"),
                     cves=cve_list,
                     cve_details=cve_details,
-                    mitre_techniques=json.loads(r["mitre_techniques_json"] or "[]"),
-                    threat_actors=json.loads(r["threat_actors_json"] or "[]"),
+                    mitre_techniques=mitre_list,
+                    mitre_details=mitre_details,
+                    threat_actors=actor_list,
+                    actor_profiles=actor_profiles,
                     vendors=json.loads(r["vendors_json"] or "[]"),
                     max_cvss=r["max_cvss"],
                     max_epss=r["max_epss"],
@@ -1171,9 +1297,144 @@ class Database:
                     clustering_method=r["clustering_method"],
                     first_seen=r["first_seen"],
                     last_seen=r["last_seen"],
-                    articles=articles_by_cluster.get(r["id"], []),
+                    articles=cluster_articles,
                 )
             )
+        return result
+
+    # ---- ETDA Threat Group Cards / Threat Actors ----
+
+    def _row_to_threat_actor(self, row: sqlite3.Row) -> ThreatActorProfileOut:
+        return ThreatActorProfileOut(
+            name=row["name"],
+            aliases=json.loads(row["aliases_json"] or "[]"),
+            country=row["country"],
+            motivation=row["motivation"],
+            first_seen=row["first_seen"],
+            target_sectors=json.loads(row["target_sectors_json"] or "[]"),
+            target_countries=json.loads(row["target_countries_json"] or "[]"),
+            tools=json.loads(row["tools_json"] or "[]"),
+            mitre_techniques=json.loads(row["mitre_techniques_json"] or "[]"),
+            description=row["description"] or "",
+            etda_url=row["etda_url"] or "",
+            source=row["source"] or "ETDA Threat Group Cards",
+        )
+
+    def upsert_threat_actors(
+        self,
+        actors: list[dict[str, Any]],
+        *,
+        preserve_existing: bool = True,
+    ) -> int:
+        if not actors:
+            return 0
+        now = utc_now_iso()
+        sql = (
+            """
+            INSERT INTO threat_actors
+            (name, aliases_json, country, motivation, first_seen, target_sectors_json,
+             target_countries_json, tools_json, mitre_techniques_json, description,
+             etda_url, source, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(name) DO UPDATE SET
+                aliases_json = CASE WHEN threat_actors.aliases_json = '[]' THEN excluded.aliases_json ELSE threat_actors.aliases_json END,
+                country = COALESCE(threat_actors.country, excluded.country),
+                motivation = COALESCE(threat_actors.motivation, excluded.motivation),
+                first_seen = COALESCE(threat_actors.first_seen, excluded.first_seen),
+                target_sectors_json = CASE WHEN threat_actors.target_sectors_json = '[]' THEN excluded.target_sectors_json ELSE threat_actors.target_sectors_json END,
+                target_countries_json = CASE WHEN threat_actors.target_countries_json = '[]' THEN excluded.target_countries_json ELSE threat_actors.target_countries_json END,
+                tools_json = CASE WHEN threat_actors.tools_json = '[]' THEN excluded.tools_json ELSE threat_actors.tools_json END,
+                mitre_techniques_json = CASE WHEN threat_actors.mitre_techniques_json = '[]' THEN excluded.mitre_techniques_json ELSE threat_actors.mitre_techniques_json END,
+                description = CASE WHEN threat_actors.description = '' THEN excluded.description ELSE threat_actors.description END,
+                etda_url = CASE WHEN threat_actors.etda_url = '' THEN excluded.etda_url ELSE threat_actors.etda_url END,
+                updated_at = excluded.updated_at
+            """
+            if preserve_existing
+            else """
+            INSERT INTO threat_actors
+            (name, aliases_json, country, motivation, first_seen, target_sectors_json,
+             target_countries_json, tools_json, mitre_techniques_json, description,
+             etda_url, source, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(name) DO UPDATE SET
+                aliases_json = excluded.aliases_json,
+                country = COALESCE(excluded.country, threat_actors.country),
+                motivation = COALESCE(excluded.motivation, threat_actors.motivation),
+                first_seen = COALESCE(excluded.first_seen, threat_actors.first_seen),
+                target_sectors_json = excluded.target_sectors_json,
+                target_countries_json = excluded.target_countries_json,
+                tools_json = excluded.tools_json,
+                mitre_techniques_json = excluded.mitre_techniques_json,
+                description = excluded.description,
+                etda_url = excluded.etda_url,
+                source = excluded.source,
+                updated_at = excluded.updated_at
+            """
+        )
+        with self.connect() as conn:
+            conn.executemany(
+                sql,
+                [
+                    (
+                        str(p["name"]).strip(),
+                        json.dumps(p.get("aliases", [])),
+                        p.get("country"),
+                        p.get("motivation"),
+                        p.get("first_seen"),
+                        json.dumps(p.get("target_sectors", [])),
+                        json.dumps(p.get("target_countries", [])),
+                        json.dumps(p.get("tools", [])),
+                        json.dumps(p.get("mitre_techniques", [])),
+                        p.get("description", ""),
+                        p.get("etda_url", ""),
+                        p.get("source", "ETDA Threat Group Cards"),
+                        now,
+                    )
+                    for p in actors
+                    if p.get("name")
+                ],
+            )
+        return len(actors)
+
+    def list_threat_actors(
+        self,
+        *,
+        search: str | None = None,
+        limit: int = 200,
+    ) -> list[ThreatActorProfileOut]:
+        with self.connect() as conn:
+            if search and search.strip():
+                like = f"%{search.strip()}%"
+                rows = conn.execute(
+                    """
+                    SELECT * FROM threat_actors
+                    WHERE name LIKE ? OR aliases_json LIKE ? OR country LIKE ?
+                       OR target_sectors_json LIKE ? OR tools_json LIKE ? OR description LIKE ?
+                    ORDER BY name ASC
+                    LIMIT ?
+                    """,
+                    (like, like, like, like, like, like, limit),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM threat_actors ORDER BY name ASC LIMIT ?",
+                    (limit,),
+                ).fetchall()
+            return [self._row_to_threat_actor(r) for r in rows]
+
+    def get_threat_actors_map(self, names: list[str]) -> dict[str, ThreatActorProfileOut]:
+        """Look up ThreatActorProfileOut by canonical name or alias (lowercased key)."""
+        if not names:
+            return {}
+        wanted = {n.strip().lower() for n in names if n and n.strip()}
+        result: dict[str, ThreatActorProfileOut] = {}
+        with self.connect() as conn:
+            rows = conn.execute("SELECT * FROM threat_actors").fetchall()
+            for r in rows:
+                prof = self._row_to_threat_actor(r)
+                keys = {prof.name.lower(), *(a.lower() for a in prof.aliases)}
+                for k in keys & wanted:
+                    result.setdefault(k, prof)
         return result
 
     def list_clusters(

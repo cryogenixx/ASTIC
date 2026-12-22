@@ -1250,6 +1250,136 @@ class ASTICPipelineTests(unittest.TestCase):
             self.assertEqual(exported_kev["total_kev"], 2)
             self.assertEqual(len(exported_kev["bulletins"]), 1)
 
+    def test_jfrog_html_feed_mitre_attack_and_etda_enrichment(self) -> None:
+        from astic.clustering import rebuild_clusters
+        from astic.extraction import extract_entities
+        from astic.ingestion import parse_xml_feed
+        from astic.models import SourceCreate
+        from astic.threat_actors import parse_misp_galaxy_actors
+
+        # 1. Verify JFrog + newly curated supply-chain/CTI feeds are in default sources
+        source_names = {s.name for s in self.db.list_sources()}
+        for expected in (
+            "JFrog Security Research",
+            "Datadog Security Labs",
+            "Snyk Security Research Blog",
+            "Sonatype Supply Chain Security",
+            "Check Point Research",
+        ):
+            self.assertIn(expected, source_names)
+
+        # 2. Verify HTML research-index fallback parser extracts JFrog research posts cleanly
+        jfrog_html = b"""<!doctype html>
+        <html><head><title>JFrog Security Real Time Posts</title></head><body>
+          <article>
+            <a href="/post/leaderboardcoup-skills-sh-campaign-windows-infostealer/">
+              <h2>LeaderboardCoup - Massive skills.sh campaign delivers Windows infostealer</h2>
+            </a>
+            <p>Malicious agent skills on skills.sh use runInThisContext and EtherHiding smart contracts to deploy a browser credential infostealer.</p>
+            <span>21 Dec, 2026</span>
+          </article>
+        </body></html>"""
+        feed_title, entries = parse_xml_feed(jfrog_html, base_url="https://research.jfrog.com/post/")
+        self.assertEqual(feed_title, "JFrog Security Real Time Posts")
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(
+            entries[0]["url"],
+            "https://research.jfrog.com/post/leaderboardcoup-skills-sh-campaign-windows-infostealer/",
+        )
+        self.assertEqual(entries[0]["published_at"], "2026-12-21T00:00:00Z")
+
+        # 3. Verify ETDA / MISP Galaxy threat actor JSON parser
+        galaxy_json = json.dumps(
+            {
+                "values": [
+                    {
+                        "value": "TestGroupX",
+                        "description": "Custom APT group parsed from ETDA MISP galaxy JSON.",
+                        "meta": {
+                            "synonyms": ["ShadowAlias99", "UNC9999"],
+                            "country": "CN",
+                            "cfr-type-of-incident": ["Espionage"],
+                            "cfr-target-category": ["Telecommunications", "Government"],
+                            "tools": ["CustomBackdoor"],
+                            "refs": ["https://apt.etda.or.th/cgi-bin/showcard.cgi?g=TestGroupX"],
+                        },
+                    }
+                ]
+            }
+        ).encode("utf-8")
+        parsed_actors = parse_misp_galaxy_actors(galaxy_json)
+        self.assertEqual(len(parsed_actors), 1)
+        self.assertEqual(parsed_actors[0]["country"], "China")
+        self.assertIn("UNC9999", parsed_actors[0]["aliases"])
+        self.db.upsert_threat_actors(parsed_actors)
+
+        # 4. Verify behavioral MITRE ATT&CK inference + ETDA alias resolution + actor_profiles hydration on clusters
+        src_jfrog = self.db.create_source(
+            SourceCreate(name="JFrog Test", url="https://research.jfrog.test/post/", category="supply_chain")
+        )
+        ent_sc = extract_entities(
+            entries[0]["title"],
+            entries[0]["summary"],
+            entries[0]["url"],
+            source_category="supply_chain",
+        )
+        # No explicit T1xxx IDs in text -> behavioral inference should still map Supply Chain + Infostealer + Web Service
+        self.assertIn("T1195.002", ent_sc.mitre_techniques)
+        self.assertIn("T1555.003", ent_sc.mitre_techniques)
+        self.db.upsert_article(
+            {
+                "source_id": src_jfrog.id,
+                "external_id": "jfrog-1",
+                "title": entries[0]["title"],
+                "url": entries[0]["url"],
+                "summary": entries[0]["summary"],
+                "published_at": "2026-12-21T10:00:00Z",
+                "cves": ent_sc.cves,
+                "mitre_techniques": ent_sc.mitre_techniques,
+                "attack_vectors": ent_sc.attack_vectors,
+                "threat_actors": ent_sc.threat_actors,
+                "vendors": ent_sc.vendors,
+                "exploit_signals": ent_sc.exploit_signals,
+            }
+        )
+
+        # Article referencing ETDA alias 'UNC9999' AND curated ETDA alias 'Earth Estries' (Salt Typhoon) with NO explicit T1xxx
+        self.db.upsert_article(
+            {
+                "source_id": src_jfrog.id,
+                "external_id": "actor-alias-1",
+                "title": "Earth Estries and UNC9999 Target Telecom Edge Routers",
+                "url": "https://research.jfrog.test/post/telecom-campaign",
+                "summary": "Researchers observed Earth Estries deploying webshells on exposed edge appliances.",
+                "published_at": "2026-12-21T11:00:00Z",
+                "cves": [],
+                "mitre_techniques": [],
+                "attack_vectors": ["Edge / VPN Appliance Exploit"],
+                "threat_actors": [],
+                "vendors": [],
+                "exploit_signals": [],
+            }
+        )
+
+        rebuild_clusters(self.db)
+        clusters = self.db.list_clusters(limit=20)
+
+        lc = next(c for c in clusters if "LeaderboardCoup" in c.title)
+        self.assertIn("T1195.002", lc.mitre_techniques)
+        mitre_by_id = {m.id: m for m in lc.mitre_details}
+        self.assertIn("T1195.002", mitre_by_id)
+        self.assertEqual(mitre_by_id["T1195.002"].name, "Compromise Software Supply Chain")
+        self.assertEqual(mitre_by_id["T1195.002"].url, "https://attack.mitre.org/techniques/T1195/002/")
+
+        telecom = next(c for c in clusters if "Earth Estries" in c.title)
+        self.assertIn("Salt Typhoon", telecom.threat_actors)
+        self.assertIn("TestGroupX", telecom.threat_actors)
+        profile_by_name = {p.name: p for p in telecom.actor_profiles}
+        self.assertIn("Salt Typhoon", profile_by_name)
+        self.assertIn("apt.etda.or.th", profile_by_name["Salt Typhoon"].etda_url)
+        self.assertEqual(profile_by_name["Salt Typhoon"].country, "China")
+        self.assertIn("T1505.003", telecom.mitre_techniques)
+
 
 if __name__ == "__main__":
     unittest.main()
