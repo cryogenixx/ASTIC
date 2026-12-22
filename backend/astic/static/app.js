@@ -677,6 +677,7 @@ async function loadClusters() {
   params.set("sort", f.sort);
 
   state.clusters = await apiFetch(`/api/clusters?${params.toString()}`);
+  updateMobileFiltersBadge();
   renderClusters();
 }
 
@@ -724,10 +725,17 @@ function renderStats() {
   }
 
   const expBadge = $("exposures-badge");
+  const openExp = s.open_exposures_count || 0;
   if (expBadge) {
-    const openExp = s.open_exposures_count || 0;
     expBadge.textContent = String(openExp);
     expBadge.classList.toggle("hidden", openExp === 0);
+  }
+
+  const mobileMenuBadge = $("mobile-menu-badge");
+  if (mobileMenuBadge) {
+    const attention = unread + openExp;
+    mobileMenuBadge.textContent = String(attention);
+    mobileMenuBadge.classList.toggle("hidden", attention === 0);
   }
 }
 
@@ -1740,8 +1748,67 @@ function initThemeToggle() {
   });
 }
 
+function closeMobileMenu() {
+  const topbar = $("topbar");
+  const menuBtn = $("btn-mobile-menu");
+  if (topbar) topbar.classList.remove("mobile-menu-open");
+  if (menuBtn) menuBtn.setAttribute("aria-expanded", "false");
+}
+
+function updateMobileFiltersBadge() {
+  const badge = $("mobile-filters-badge");
+  if (!badge) return;
+  const f = state.filters;
+  let activeCount = 0;
+  if (f.category) activeCount += 1;
+  if (f.attack_vector) activeCount += 1;
+  if (f.kev_only) activeCount += 1;
+  if (f.min_cvss) activeCount += 1;
+  if (f.min_epss) activeCount += 1;
+  if (f.exploit_maturity) activeCount += 1;
+  badge.textContent = String(activeCount);
+  badge.classList.toggle("hidden", activeCount === 0);
+}
+
+function initMobileNavigation() {
+  const topbar = $("topbar");
+  const menuBtn = $("btn-mobile-menu");
+  const actions = $("topbar-actions");
+  if (topbar && menuBtn && actions) {
+    menuBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const open = topbar.classList.toggle("mobile-menu-open");
+      menuBtn.setAttribute("aria-expanded", String(open));
+    });
+    actions.addEventListener("click", (e) => {
+      if (e.target.closest("button")) {
+        closeMobileMenu();
+      }
+    });
+    document.addEventListener("click", (e) => {
+      if (topbar.classList.contains("mobile-menu-open") && !topbar.contains(e.target)) {
+        closeMobileMenu();
+      }
+    });
+    document.addEventListener("keydown", (e) => {
+      if (e.key === "Escape") closeMobileMenu();
+    });
+  }
+
+  const filtersBtn = $("btn-mobile-filters");
+  const sidebar = $("sidebar");
+  if (filtersBtn && sidebar) {
+    filtersBtn.addEventListener("click", () => {
+      const open = sidebar.classList.toggle("filters-open");
+      filtersBtn.setAttribute("aria-expanded", String(open));
+    });
+  }
+  updateMobileFiltersBadge();
+}
+
 function wireEvents() {
   initThemeToggle();
+  initMobileNavigation();
   let searchTimer = null;
   $("search-input").addEventListener("input", (e) => {
     clearTimeout(searchTimer);

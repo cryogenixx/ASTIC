@@ -123,12 +123,48 @@
     </div>
 
     <div id="app" class="app-shell hidden">
-      <header class="topbar">
-        <div class="topbar-brand">
-          <img class="brand-logo" src="/static/astic-logo.png" alt="ASTIC logo" />
-          <div>
-            <h1 class="brand-title">ASTIC</h1>
-            <p class="brand-subtitle">CTI &amp; Vulnerability RSS Intelligence</p>
+      <header id="topbar" class="topbar">
+        <div class="topbar-head">
+          <div class="topbar-brand">
+            <img class="brand-logo" src="/static/astic-logo.png" alt="ASTIC logo" />
+            <div class="brand-text">
+              <h1 class="brand-title">ASTIC</h1>
+              <p class="brand-subtitle">CTI &amp; Vulnerability RSS Intelligence</p>
+            </div>
+          </div>
+
+          <div class="mobile-topbar-controls">
+            <button
+              id="btn-mobile-theme-toggle"
+              class="theme-toggle-btn"
+              type="button"
+              data-theme-toggle
+              aria-label="Switch to Light Mode"
+              title="Switch to Light Mode"
+            >
+              <svg class="theme-icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <circle cx="12" cy="12" r="4"></circle>
+                <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"></path>
+              </svg>
+              <svg class="theme-icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"></path>
+              </svg>
+            </button>
+            <button
+              id="btn-mobile-menu"
+              class="btn btn-secondary mobile-menu-btn"
+              type="button"
+              aria-expanded="false"
+              aria-controls="topbar-actions"
+              aria-label="Toggle navigation menu"
+            >
+              <svg class="mobile-menu-icon" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+                <path d="M4 7h16M4 12h16M4 17h16"></path>
+              </svg>
+              <span>Menu</span>
+              <span id="mobile-menu-badge" class="badge-count hidden">0</span>
+              <span class="mobile-chevron" aria-hidden="true">▾</span>
+            </button>
           </div>
         </div>
 
@@ -151,7 +187,7 @@
           </div>
         </div>
 
-        <div class="topbar-actions">
+        <div id="topbar-actions" class="topbar-actions">
           <button id="btn-ingest" class="btn btn-primary" type="button" title="Fetch all enabled RSS/JSON/CSV feeds">
             Refresh
           </button>
@@ -172,7 +208,7 @@
           </button>
           <button
             id="btn-theme-toggle"
-            class="theme-toggle-btn"
+            class="theme-toggle-btn desktop-theme-toggle"
             type="button"
             data-theme-toggle
             aria-label="Switch to Light Mode"
@@ -196,7 +232,7 @@
       <div id="status-banner" class="status-banner hidden" role="status" aria-live="polite"></div>
 
       <div class="workspace">
-        <aside class="sidebar" aria-label="Threat filters">
+        <aside id="sidebar" class="sidebar" aria-label="Threat filters">
           <section class="filter-section">
             <h2 class="section-heading">Intelligence Streams</h2>
             <ul id="category-list" class="nav-list"></ul>
@@ -264,6 +300,18 @@
             </div>
 
             <div class="toolbar-controls">
+              <button
+                id="btn-mobile-filters"
+                class="btn btn-secondary mobile-filters-btn"
+                type="button"
+                aria-expanded="false"
+                aria-controls="sidebar"
+              >
+                <span>Filters</span>
+                <span id="mobile-filters-badge" class="badge-count hidden">0</span>
+                <span class="mobile-chevron" aria-hidden="true">▾</span>
+              </button>
+
               <label class="inline-label" for="sort-select">Sort</label>
               <select id="sort-select">
                 <option value="priority">Priority Score</option>
