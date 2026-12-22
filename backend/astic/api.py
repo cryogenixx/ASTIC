@@ -788,10 +788,19 @@ def create_app(
     @app.get("/api/cves", response_model=list[CveEnrichment])
     def list_cves(
         kev_only: bool = False,
+        sort: str = Query(default="priority", pattern="^(priority|recent|cvss)$"),
         limit: int = Query(default=100, ge=1, le=500),
         _auth: tuple[UserOut | None, SessionOut | None] = Depends(require_session),
     ) -> list[CveEnrichment]:
-        return db.list_cves(kev_only=kev_only, limit=limit)
+        return db.list_cves(kev_only=kev_only, sort=sort, limit=limit)
+
+    @app.get("/api/kev")
+    def get_kev_catalog(
+        sort: str = Query(default="recent", pattern="^(recent|priority|cvss)$"),
+        limit: int = Query(default=200, ge=1, le=500),
+        _auth: tuple[UserOut | None, SessionOut | None] = Depends(require_session),
+    ) -> dict[str, Any]:
+        return db.get_kev_catalog(sort=sort, limit=limit)
 
     # ---- Briefings & Scheduled Digests ----
 

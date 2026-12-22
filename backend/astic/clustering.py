@@ -15,6 +15,7 @@ from .config import settings
 from .database import Database
 from .enrichment import compute_exploit_maturity
 from .extraction import (
+    CVE_PATTERN,
     cve_year,
     extract_entities,
     extract_named_vulnerabilities,
@@ -507,18 +508,53 @@ def _synthesize_title_and_summary(
     return title[:180], summary[:650]
 
 
+CISA_KEV_BATCH_RE = re.compile(
+    r"^cisa\s+adds\s+.+?\b(?:known\s+exploited\s+vulnerabilit|vulnerabilit.+?known\s+exploited)",
+    re.IGNORECASE,
+)
+
+
+def _cisa_kev_batch_cves(art: ArticleOut) -> set[str]:
+    """Return full raw CVE set if article is a multi-CVE 'CISA Adds ... KEV to Catalog' batch announcement."""
+    if not CISA_KEV_BATCH_RE.match((art.title or "").strip()):
+        return set()
+    raw = {c.upper() for c in art.cves}
+    raw.update(m.upper() for m in CVE_PATTERN.findall(f"{art.title} {art.summary} {art.url}"))
+    return raw if len(raw) >= 2 else set()
+
+
 def rebuild_clusters(db: Database, *, window_days: int | None = None) -> int:
     """Cluster recent articles via hybrid single-CVE + vuln-name + attack-vector/entity + TF-IDF correlation."""
+    # Collapse any pre-existing duplicate rows (e.g. rotating RSS GUIDs) before clustering
+    db.dedupe_articles()
+
     days = window_days if window_days is not None else settings.cluster_window_days
     since_dt = datetime.now(timezone.utc) - timedelta(days=days)
     since_iso = since_dt.replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
-    articles = db.list_articles(limit=600, since_iso=since_iso)
-    if not articles:
+    all_articles = db.list_articles(limit=600, since_iso=since_iso)
+    if not all_articles:
         # Fall back to all articles if everything is older than the window
-        articles = db.list_articles(limit=600)
-    if not articles:
+        all_articles = db.list_articles(limit=600)
+    if not all_articles:
         return db.replace_clusters([])
+
+    # Pull out multi-CVE CISA KEV batch announcements ('CISA Adds X Known Exploited Vulnerabilities...')
+    # so they never create a noisy mega-cluster or bridge unrelated CVEs via Union-Find; instead we
+    # attach them non-transitively to every matching CVE cluster after clustering finishes.
+    kev_batch_bulletins: list[tuple[ArticleOut, set[str]]] = []
+    articles: list[ArticleOut] = []
+    for art in all_articles:
+        batch_cves = _cisa_kev_batch_cves(art)
+        if batch_cves:
+            kev_batch_bulletins.append((art, batch_cves))
+        else:
+            articles.append(art)
+
+    if not articles and kev_batch_bulletins:
+        # Edge case: only batch bulletins exist in DB — fall back to clustering them normally
+        articles = [art for art, _ in kev_batch_bulletins]
+        kev_batch_bulletins = []
 
     sources = db.list_sources()
     trust_map = {s.id: s.trust_weight for s in sources}
@@ -670,15 +706,19 @@ def rebuild_clusters(db: Database, *, window_days: int | None = None) -> int:
         groups.setdefault(root, []).append(idx)
 
     cluster_records: list[dict[str, Any]] = []
-    for root, member_indices in groups.items():
-        members = [articles[idx] for idx in member_indices]
-        members.sort(key=lambda a: a.published_at, reverse=True)
+    cluster_source_sets: list[set[int]] = []
 
-        # Aggregate entities (using stale-filtered CVEs newest-first + publisher-stripped clean_vendors)
-        cves = sort_cves_newest_first({c for idx in member_indices for c in effective_cves[idx]})
+    def _build_record(
+        members: list[ArticleOut],
+        member_cves: list[str],
+        member_vendors: list[str],
+        reasons_set: set[str],
+    ) -> tuple[dict[str, Any], set[int]]:
+        members.sort(key=lambda a: a.published_at, reverse=True)
+        cves = sort_cves_newest_first(member_cves)
         mitre = sorted({t for m in members for t in m.mitre_techniques})
         actors = sorted({ac for m in members for ac in m.threat_actors})
-        vendors = sorted({v for idx in member_indices for v in clean_vendors[idx]})
+        vendors = sorted(set(member_vendors))
         categories = sorted({m.source_category for m in members})
 
         vec_counts: Counter[str] = Counter()
@@ -689,7 +729,6 @@ def rebuild_clusters(db: Database, *, window_days: int | None = None) -> int:
         ordered_vectors = [v for v, _ in vec_counts.most_common()]
         primary_vector = ordered_vectors[0] if ordered_vectors else "General Threat Intelligence"
 
-        # Aggregate CVE telemetry & Exploit Maturity
         cvss_vals: list[float] = []
         epss_vals: list[float] = []
         has_kev = False
@@ -709,7 +748,6 @@ def rebuild_clusters(db: Database, *, window_days: int | None = None) -> int:
             if EXPLOIT_MATURITY_RANK.get(enr.exploit_maturity, 0) > EXPLOIT_MATURITY_RANK.get(best_maturity, 0):
                 best_maturity = enr.exploit_maturity
 
-        # Also evaluate article-level exploit signals (even when no CVE or unenriched)
         signal_maturity = compute_exploit_maturity(
             in_kev=has_kev,
             epss_score=max(epss_vals) if epss_vals else None,
@@ -753,7 +791,7 @@ def rebuild_clusters(db: Database, *, window_days: int | None = None) -> int:
             max_epss=max_epss,
         )
 
-        reasons = sorted(uf.reasons.get(root, set()))
+        reasons = sorted(reasons_set)
         if not reasons:
             method = "single_source"
         elif len(reasons) == 1:
@@ -764,32 +802,82 @@ def rebuild_clusters(db: Database, *, window_days: int | None = None) -> int:
         key_seed = "|".join(cves[:3]) if cves else f"{primary_vector}|{members[0].id}|{title[:60]}"
         cluster_key = hashlib.sha256(key_seed.encode("utf-8")).hexdigest()[:20]
 
-        cluster_records.append(
-            {
-                "cluster_key": cluster_key,
-                "title": title,
-                "summary": summary,
-                "primary_attack_vector": primary_vector,
-                "attack_vectors": ordered_vectors[:5],
-                "categories": categories,
-                "cves": cves,
-                "mitre_techniques": mitre,
-                "threat_actors": actors,
-                "vendors": vendors,
-                "max_cvss": max_cvss,
-                "max_epss": max_epss,
-                "has_kev": has_kev,
-                "exploit_maturity": best_maturity,
-                "priority_score": priority_score,
-                "severity_tier": severity_tier,
-                "article_count": len(members),
-                "source_count": len(unique_sources),
-                "clustering_method": method,
-                "first_seen": first_seen,
-                "last_seen": last_seen,
-                "article_ids": [m.id for m in members],
-            }
-        )
+        rec = {
+            "cluster_key": cluster_key,
+            "title": title,
+            "summary": summary,
+            "primary_attack_vector": primary_vector,
+            "attack_vectors": ordered_vectors[:5],
+            "categories": categories,
+            "cves": cves,
+            "mitre_techniques": mitre,
+            "threat_actors": actors,
+            "vendors": vendors,
+            "max_cvss": max_cvss,
+            "max_epss": max_epss,
+            "has_kev": has_kev,
+            "exploit_maturity": best_maturity,
+            "priority_score": priority_score,
+            "severity_tier": severity_tier,
+            "article_count": len(members),
+            "source_count": len(unique_sources),
+            "clustering_method": method,
+            "first_seen": first_seen,
+            "last_seen": last_seen,
+            "article_ids": [m.id for m in members],
+        }
+        return rec, unique_sources
+
+    for root, member_indices in groups.items():
+        members = [articles[idx] for idx in member_indices]
+        member_cves = [c for idx in member_indices for c in effective_cves[idx]]
+        member_vendors = [v for idx in member_indices for v in clean_vendors[idx]]
+        rec, src_set = _build_record(members, member_cves, member_vendors, uf.reasons.get(root, set()))
+        cluster_records.append(rec)
+        cluster_source_sets.append(src_set)
+
+    # Non-transitive fan-out: attach multi-CVE CISA KEV batch bulletins to every matching CVE cluster
+    # WITHOUT merging those clusters together or leaking the bulletin's other CVEs/vendors into them.
+    for batch_art, batch_cves in kev_batch_bulletins:
+        matched_any = False
+        for idx, rec in enumerate(cluster_records):
+            rec_cves = set(rec["cves"])
+            if not rec_cves or not (rec_cves & batch_cves):
+                continue
+            # Attach to focused single-CVE clusters (or multi-CVE clusters whose CVEs are all covered by the batch)
+            if len(rec_cves) == 1 or rec_cves.issubset(batch_cves):
+                if batch_art.id not in rec["article_ids"]:
+                    rec["article_ids"].append(batch_art.id)
+                    rec["article_count"] = len(rec["article_ids"])
+                cluster_source_sets[idx].add(batch_art.source_id)
+                rec["source_count"] = len(cluster_source_sets[idx])
+                if batch_art.source_category not in rec["categories"]:
+                    rec["categories"] = sorted({*rec["categories"], batch_art.source_category})
+                rec["has_kev"] = True
+                if EXPLOIT_MATURITY_RANK.get("weaponized_kev", 0) > EXPLOIT_MATURITY_RANK.get(rec["exploit_maturity"], 0):
+                    rec["exploit_maturity"] = "weaponized_kev"
+                if batch_art.published_at > rec["last_seen"]:
+                    rec["last_seen"] = batch_art.published_at
+                if batch_art.published_at < rec["first_seen"]:
+                    rec["first_seen"] = batch_art.published_at
+                matched_any = True
+
+        if not matched_any:
+            # Fallback: if no individual CVE cluster existed yet, preserve the bulletin standalone
+            batch_filtered = filter_stale_cves(
+                batch_cves,
+                title=batch_art.title,
+                url=batch_art.url,
+                reference_year=_parse_iso(batch_art.published_at).year,
+                max_year_gap=max_year_gap,
+                max_age_years=max_age_years,
+            )
+            batch_vendors = extract_entities(
+                batch_art.title, batch_art.summary, "", source_category=batch_art.source_category
+            ).vendors
+            rec, src_set = _build_record([batch_art], batch_filtered, batch_vendors, set())
+            cluster_records.append(rec)
+            cluster_source_sets.append(src_set)
 
     cluster_records.sort(key=lambda r: (r["priority_score"], r["last_seen"]), reverse=True)
     return db.replace_clusters(cluster_records)

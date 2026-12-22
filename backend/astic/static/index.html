@@ -177,7 +177,7 @@
             <span class="metric-label">Critical</span>
             <span class="metric-value" id="stat-critical">0</span>
           </div>
-          <div class="metric-chip metric-kev">
+          <div class="metric-chip metric-kev metric-clickable" id="chip-kev-catalog" role="button" tabindex="0" title="Open CISA KEV Catalog & Recent Additions">
             <span class="metric-label">CISA KEV</span>
             <span class="metric-value" id="stat-kev">0</span>
           </div>
@@ -190,6 +190,9 @@
         <div id="topbar-actions" class="topbar-actions">
           <button id="btn-ingest" class="btn btn-primary" type="button" title="Fetch all enabled RSS/JSON/CSV feeds">
             Refresh
+          </button>
+          <button id="btn-kev-catalog" class="btn btn-secondary" type="button" title="CISA Known Exploited Vulnerabilities added to catalog & batch bulletins">
+            KEV Catalog
           </button>
           <button id="btn-adversary" class="btn btn-secondary" type="button" title="Ransomware leak-site tracker, IAB/stealer domain watch & RMM/BYOVD tradecraft">
             Adversary <span id="exposures-badge" class="badge-count hidden">0</span>
@@ -1024,6 +1027,43 @@
                 <div id="iocs-table-wrap" class="sources-table-wrap"></div>
               </div>
             </div>
+          </div>
+        </div>
+      </div>
+      <!-- CISA KEV Catalog & Additions Modal -->
+      <div id="kev-modal" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-label="CISA KEV Catalog">
+        <div class="modal modal-wide">
+          <div class="modal-head">
+            <div>
+              <h2>CISA Known Exploited Vulnerabilities (KEV) Catalog</h2>
+              <p class="muted-text" style="margin:2px 0 0;font-size:12px">
+                Individual KEV additions tracked in ASTIC. Multi-CVE CISA batch releases are fanned out into each matching cluster without cross-merging unrelated CVEs.
+              </p>
+            </div>
+            <button id="btn-close-kev" class="btn btn-ghost" type="button">✕ Close</button>
+          </div>
+
+          <div class="modal-body" style="padding:18px 20px">
+            <div id="kev-bulletins-section" class="hidden" style="margin-bottom:14px">
+              <div class="drawer-section-title" style="margin-bottom:8px">Recent CISA KEV Batch Releases</div>
+              <div id="kev-bulletins-list" class="kev-bulletins-strip"></div>
+            </div>
+
+            <div class="kev-toolbar">
+              <input id="kev-search" type="search" placeholder="Search CVE, vendor, product, or vulnerability name..." />
+              <select id="kev-sort" style="width:190px">
+                <option value="recent">Date Added (Newest)</option>
+                <option value="priority">EPSS Probability</option>
+                <option value="cvss">CVSS Score</option>
+              </select>
+              <label class="toggle-row" for="kev-ransomware-only" style="margin:0;white-space:nowrap;padding:5px 10px">
+                <span>Ransomware Only</span>
+                <input id="kev-ransomware-only" type="checkbox" />
+              </label>
+            </div>
+
+            <div id="kev-count-summary" class="mono-meta" style="margin-bottom:8px"></div>
+            <div id="kev-table-wrap" class="sources-table-wrap"></div>
           </div>
         </div>
       </div>

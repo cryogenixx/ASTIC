@@ -911,17 +911,23 @@ class ASTICPipelineTests(unittest.TestCase):
         c2_cluster = next(c for c in clusters if "Cobalt Strike" in c.title)
         self.assertEqual(c2_cluster.cves, [])
 
-        # Multi-CVE roundup keeps its roundup headline rather than ADOdb
-        roundup = next(c for c in clusters if "CISA Adds 22 New Vulnerabilities" in c.title)
-        self.assertNotIn("ADOdb", roundup.title)
-        self.assertGreaterEqual(len(roundup.cves), 3)
+        # Non-CISA multi-CVE roundup keeps its own roundup headline untouched
+        dual_roundup = next(c for c in clusters if "Comparing NemesIIS" in c.title)
+        self.assertEqual(len(dual_roundup.cves), 2)
 
-        # Legacy duplicated KEV title/summary gets cleaned cleanly
+        # CISA KEV batch announcement ('CISA Adds 22...') fans out into matching single-CVE cluster (vCenter)
+        # instead of creating a noisy standalone 22-CVE cluster or replacing titles with ADOdb
+        self.assertFalse(any("CISA Adds 22 New Vulnerabilities" in c.title for c in clusters))
+        self.assertFalse(any("ADOdb" in c.title for c in clusters))
+
+        # Legacy duplicated KEV title/summary gets cleaned cleanly AND carries the attached CISA batch bulletin
         vcenter = next(c for c in clusters if c.cves == ["CVE-2026-123903"])
         self.assertEqual(
             vcenter.title,
             "CVE-2026-123903 — Broadcom VMware vCenter Server Improper Authentication Vulnerability",
         )
+        self.assertEqual(vcenter.article_count, 2)
+        self.assertTrue(any("CISA Adds 22 New Vulnerabilities" in a.title for a in vcenter.articles))
         self.assertNotIn("Broadcom VMware vCenter Server Broadcom VMware", vcenter.title)
         self.assertNotIn("Broadcom VMware vCenter Server Broadcom VMware", vcenter.summary)
 
@@ -1075,6 +1081,174 @@ class ASTICPipelineTests(unittest.TestCase):
         zyxel_2022 = next(c for c in clusters if "CVE-2022-0342" in c.cves)
         self.assertEqual(zyxel_2022.cves, ["CVE-2022-0342"])
         self.assertEqual(zyxel_2022.article_count, 1)
+
+    def test_article_dedup_cisa_kev_fanout_and_kev_catalog(self) -> None:
+        from astic.clustering import rebuild_clusters
+        from astic.extraction import extract_entities
+        from astic.models import CveEnrichment, SourceCreate
+        from astic.static_site import export_static_site
+
+        src_cs = self.db.create_source(
+            SourceCreate(name="CrowdStrike Blog", url="https://cs.test/rss", category="adversary_campaign", trust_weight=1.4)
+        )
+        src_kev = self.db.create_source(
+            SourceCreate(name="CISA KEV", url="https://cisa.test/kev", feed_type="cisa_kev_json", category="cve_kev", trust_weight=1.6)
+        )
+        src_cisa_rss = self.db.create_source(
+            SourceCreate(name="CISA Advisories", url="https://cisa.test/all.xml", category="gov_bulletin", trust_weight=1.5)
+        )
+
+        # 1. Rotating GUIDs + tracking params from the same source must deduplicate cleanly in upsert_article
+        e_cs = extract_entities(
+            "How the Falcon Platform Defends Against CVE-2026-142748 (NemesIIS)",
+            "CrowdStrike Falcon detects exploitation of CVE-2026-142748.",
+            "https://crowdstrike.com/blog/nemesiis?utm_source=rss",
+            source_category="adversary_campaign",
+        )
+        id1, is_new1 = self.db.upsert_article(
+            {
+                "source_id": src_cs.id,
+                "external_id": "guid-run-1",
+                "title": "How the Falcon Platform Defends Against CVE-2026-142748 (NemesIIS)",
+                "url": "https://crowdstrike.com/blog/nemesiis?utm_source=rss",
+                "summary": "CrowdStrike Falcon detects exploitation of CVE-2026-142748.",
+                "published_at": "2026-12-14T12:00:00Z",
+                "cves": e_cs.cves,
+                "mitre_techniques": e_cs.mitre_techniques,
+                "attack_vectors": e_cs.attack_vectors,
+                "threat_actors": e_cs.threat_actors,
+                "vendors": e_cs.vendors,
+                "exploit_signals": e_cs.exploit_signals,
+            }
+        )
+        id2, is_new2 = self.db.upsert_article(
+            {
+                "source_id": src_cs.id,
+                "external_id": "guid-run-2-rotated",
+                "title": "How the Falcon Platform Defends Against CVE-2026-142748 (NemesIIS)",
+                "url": "https://crowdstrike.com/blog/nemesiis?utm_campaign=feed2",
+                "summary": "",
+                "published_at": "2026-12-14T18:00:00Z",
+                "cves": e_cs.cves,
+                "mitre_techniques": e_cs.mitre_techniques,
+                "attack_vectors": e_cs.attack_vectors,
+                "threat_actors": e_cs.threat_actors,
+                "vendors": e_cs.vendors,
+                "exploit_signals": e_cs.exploit_signals,
+            }
+        )
+        self.assertTrue(is_new1)
+        self.assertFalse(is_new2)
+        self.assertEqual(id1, id2)
+
+        # Simulate pre-existing legacy duplicate rows already cached in SQLite (bypassing upsert_article)
+        with self.db.connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO articles
+                (source_id, external_id, title, url, summary, published_at, fetched_at, cves_json)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    src_cs.id,
+                    "legacy-dup-row",
+                    "How the Falcon Platform Defends Against CVE-2026-142748 (NemesIIS)",
+                    "https://crowdstrike.com/blog/nemesiis?ref=old",
+                    "",
+                    "2026-12-14T12:00:00Z",
+                    "2026-12-14T12:00:00Z",
+                    json.dumps(["CVE-2026-142748"]),
+                ),
+            )
+
+        # 2. Two distinct individual KEV entries + one multi-CVE CISA KEV batch announcement referencing BOTH
+        for cid, title, pub in (
+            ("CVE-2026-142748", "CISA KEV: CVE-2026-142748 — Microsoft .NET Framework Code Injection Vulnerability", "2026-12-15T10:00:00Z"),
+            ("CVE-2022-0342", "CISA KEV: CVE-2022-0342 — Zyxel Multiple Firewalls Improper Authentication Vulnerability", "2026-12-15T10:00:00Z"),
+        ):
+            ent = extract_entities(title, title, f"https://cisa.gov/kev?q={cid}", source_category="cve_kev")
+            self.db.upsert_article(
+                {
+                    "source_id": src_kev.id,
+                    "external_id": f"cisa-kev:{cid}",
+                    "title": title,
+                    "url": f"https://cisa.gov/kev?q={cid}",
+                    "summary": title,
+                    "published_at": pub,
+                    "cves": ent.cves,
+                    "mitre_techniques": ent.mitre_techniques,
+                    "attack_vectors": ent.attack_vectors,
+                    "threat_actors": ent.threat_actors,
+                    "vendors": ent.vendors,
+                    "exploit_signals": ent.exploit_signals,
+                }
+            )
+            self.db.upsert_cve(
+                CveEnrichment(
+                    cve_id=cid,
+                    cvss_score=9.8,
+                    epss_score=0.95,
+                    in_kev=True,
+                    kev_date_added="2026-12-15",
+                    kev_due_date="2027-01-05",
+                    kev_ransomware_use="Known" if cid == "CVE-2026-142748" else "Unknown",
+                    exploit_maturity="weaponized_kev",
+                    vuln_name=title.split("— ", 1)[1],
+                )
+            )
+
+        # Multi-CVE CISA KEV batch announcement mentioning BOTH CVEs
+        self.db.upsert_article(
+            {
+                "source_id": src_cisa_rss.id,
+                "external_id": "cisa-batch-2",
+                "title": "CISA Adds Two Known Exploited Vulnerabilities to Catalog",
+                "url": "https://www.cisa.gov/news-events/alerts/2026/12/15/cisa-adds-two-kev",
+                "summary": "CISA added CVE-2026-142748 and CVE-2022-0342 to the KEV catalog today.",
+                "published_at": "2026-12-15T14:00:00Z",
+                "cves": ["CVE-2026-142748", "CVE-2022-0342"],
+                "mitre_techniques": [],
+                "attack_vectors": ["Vulnerability Advisory"],
+                "threat_actors": [],
+                "vendors": ["Microsoft", "Zyxel"],
+                "exploit_signals": ["active_exploitation"],
+            }
+        )
+
+        rebuild_clusters(self.db)
+        clusters = self.db.list_clusters(limit=20)
+
+        # Exactly 2 focused clusters (batch announcement did NOT merge them and did NOT stay as a noisy 3rd cluster!)
+        self.assertEqual(len(clusters), 2)
+
+        nemesiis = next(c for c in clusters if c.cves == ["CVE-2026-142748"])
+        zyxel = next(c for c in clusters if c.cves == ["CVE-2022-0342"])
+
+        # Legacy duplicate CrowdStrike row was collapsed -> exactly 3 unique articles (KEV + 1 CrowdStrike + CISA batch)
+        self.assertEqual(nemesiis.article_count, 3)
+        self.assertEqual(len([a for a in nemesiis.articles if "CrowdStrike" in a.source_name]), 1)
+        self.assertTrue(any("CISA Adds Two Known Exploited" in a.title for a in nemesiis.articles))
+
+        # Zyxel cluster ALSO received the same CISA batch bulletin non-transitively, with ZERO CVE leakage!
+        self.assertEqual(zyxel.article_count, 2)
+        self.assertEqual(zyxel.cves, ["CVE-2022-0342"])
+        self.assertTrue(any("CISA Adds Two Known Exploited" in a.title for a in zyxel.articles))
+
+        # 3. KEV catalog helper & static export kev.json
+        kev_payload = self.db.get_kev_catalog(sort="recent", limit=50)
+        self.assertEqual(kev_payload["total_kev"], 2)
+        self.assertEqual(len(kev_payload["bulletins"]), 1)
+        self.assertEqual(kev_payload["bulletins"][0]["cves"], ["CVE-2026-142748", "CVE-2022-0342"])
+        by_cid = {c["cve_id"]: c for c in kev_payload["cves"]}
+        self.assertEqual(by_cid["CVE-2026-142748"]["cluster_id"], nemesiis.id)
+        self.assertEqual(by_cid["CVE-2022-0342"]["cluster_id"], zyxel.id)
+
+        with tempfile.TemporaryDirectory() as td:
+            out_dir = Path(td) / "static_kev_test"
+            export_static_site(self.db, out_dir, fallback_demo=False)
+            exported_kev = json.loads((out_dir / "api-data" / "kev.json").read_text(encoding="utf-8"))
+            self.assertEqual(exported_kev["total_kev"], 2)
+            self.assertEqual(len(exported_kev["bulletins"]), 1)
 
 
 if __name__ == "__main__":

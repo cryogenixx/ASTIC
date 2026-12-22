@@ -840,6 +840,73 @@ select:focus {
   color: var(--crit);
 }
 
+.roundup-pill {
+  padding: 2px 7px;
+  border-radius: 4px;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 650;
+  letter-spacing: 0.03em;
+  background: var(--accent-soft);
+  color: var(--accent);
+  border: 1px solid var(--border-strong);
+}
+
+.metric-chip.metric-clickable {
+  cursor: pointer;
+  transition: border-color 0.15s ease, transform 0.12s ease;
+}
+
+.metric-chip.metric-clickable:hover,
+.metric-chip.metric-clickable:focus-visible {
+  border-color: var(--crit);
+  transform: translateY(-1px);
+  outline: none;
+}
+
+.kev-bulletins-strip {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+  gap: 10px;
+  margin-bottom: 14px;
+}
+
+.kev-bulletin-card {
+  background: var(--bg-panel);
+  border: 1px solid var(--border);
+  border-left: 3px solid var(--crit);
+  border-radius: 8px;
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.kev-bulletin-title {
+  color: var(--accent);
+  font-weight: 600;
+  font-size: 12.5px;
+  text-decoration: none;
+  line-height: 1.35;
+}
+
+.kev-bulletin-title:hover {
+  text-decoration: underline;
+}
+
+.kev-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  align-items: center;
+  margin-bottom: 12px;
+}
+
+.kev-toolbar input[type="search"] {
+  flex: 1 1 220px;
+  min-width: 0;
+}
+
 .cluster-title {
   margin: 0;
   font-size: 15.5px;

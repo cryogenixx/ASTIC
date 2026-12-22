@@ -125,7 +125,7 @@ async function ensureStaticData() {
   if (staticCache) return staticCache;
   const bust = `?v=${encodeURIComponent(window.ASTIC_SITE_META?.generated_at || "1")}`;
   const optJson = (u, fallback) => fetch(u).then((r) => (r.ok ? r.json() : fallback)).catch(() => fallback);
-  const [meta, stats, clusters, defaultSources, digests, alerts, misp, defaultIocs, adversary, hunts] = await Promise.all([
+  const [meta, stats, clusters, defaultSources, digests, alerts, misp, defaultIocs, adversary, hunts, kev] = await Promise.all([
     fetch(`./api-data/meta.json${bust}`).then((r) => r.json()),
     fetch(`./api-data/stats.json${bust}`).then((r) => r.json()),
     fetch(`./api-data/clusters.json${bust}`).then((r) => r.json()),
@@ -136,6 +136,7 @@ async function ensureStaticData() {
     optJson(`./api-data/iocs.json${bust}`, []),
     optJson(`./api-data/adversary.json${bust}`, { profile: { org_domains: [], sectors: [], peer_keywords: [] }, ransomware: [], exposures: [] }),
     optJson(`./api-data/hunts.json${bust}`, {}),
+    optJson(`./api-data/kev.json${bust}`, { total_kev: 0, cves: [], bulletins: [] }),
   ]);
 
   let sources = defaultSources;
@@ -180,6 +181,7 @@ async function ensureStaticData() {
     ransomware: adversary.ransomware || [],
     exposures,
     hunts,
+    kev,
   };
   return staticCache;
 }
@@ -493,6 +495,23 @@ async function staticApiFetch(path, options = {}) {
       tuning_notes: ["Scope to affected asset groups and correlate with Sigma/YARA detections."],
       generated_by: "deterministic_template",
       generated_at: new Date().toISOString(),
+    };
+  }
+
+  if (p === "/api/kev" && method === "GET") {
+    const sort = qs.get("sort") || "recent";
+    const cves = [...(data.kev?.cves || [])];
+    if (sort === "recent") {
+      cves.sort((a, b) => (b.kev_date_added || "").localeCompare(a.kev_date_added || "") || (b.cvss_score ?? -1) - (a.cvss_score ?? -1));
+    } else if (sort === "cvss") {
+      cves.sort((a, b) => (b.cvss_score ?? -1) - (a.cvss_score ?? -1) || (b.epss_score ?? -1) - (a.epss_score ?? -1));
+    } else {
+      cves.sort((a, b) => (b.epss_score ?? -1) - (a.epss_score ?? -1) || (b.cvss_score ?? -1) - (a.cvss_score ?? -1));
+    }
+    return {
+      total_kev: cves.length,
+      cves,
+      bulletins: data.kev?.bulletins || [],
     };
   }
 
@@ -858,6 +877,7 @@ function renderClusters() {
             <div class="cluster-kicker">
               <span class="vector-tag">${escapeHtml(c.primary_attack_vector)}</span>
               ${c.has_kev ? `<span class="kev-pill">CISA KEV</span>` : ""}
+              ${(c.cves || []).length >= 2 ? `<span class="roundup-pill" title="Combined advisory covering multiple CVEs">Multi-CVE Roundup (${c.cves.length})</span>` : ""}
               <span class="muted-text">${escapeHtml(cats)}</span>
             </div>
 
@@ -990,6 +1010,7 @@ async function openClusterDrawer(clusterId) {
       <div class="cluster-kicker" style="margin-bottom:8px">
         <span class="vector-tag">${escapeHtml(cluster.primary_attack_vector)}</span>
         ${cluster.has_kev ? `<span class="kev-pill">CISA KEV</span>` : ""}
+        ${(cluster.cves || []).length >= 2 ? `<span class="roundup-pill">Multi-CVE Roundup (${cluster.cves.length})</span>` : ""}
       </div>
       <h2 class="drawer-title">${escapeHtml(cluster.title)}</h2>
       <div class="cluster-meta-line" style="margin:6px 0 10px">
@@ -1967,6 +1988,20 @@ function wireEvents() {
   $("ioc-type-filter").addEventListener("change", loadIocs);
   $("ioc-show-expired").addEventListener("change", loadIocs);
 
+  // ---- CISA KEV Catalog Modal ----
+  $("btn-kev-catalog")?.addEventListener("click", openKevModal);
+  $("chip-kev-catalog")?.addEventListener("click", openKevModal);
+  $("chip-kev-catalog")?.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" || e.key === " ") {
+      e.preventDefault();
+      openKevModal();
+    }
+  });
+  $("btn-close-kev")?.addEventListener("click", () => $("kev-modal").classList.add("hidden"));
+  $("kev-search")?.addEventListener("input", renderKevCatalog);
+  $("kev-sort")?.addEventListener("change", loadKevCatalog);
+  $("kev-ransomware-only")?.addEventListener("change", renderKevCatalog);
+
   $("btn-scheduler-toggle").addEventListener("click", async () => {
     const endpoint = state.scheduler?.running ? "/api/scheduler/stop" : "/api/scheduler/start";
     state.scheduler = await apiFetch(endpoint, { method: "POST" });
@@ -2074,6 +2109,9 @@ function wireEvents() {
       closeAlertsModal();
       closeSecurityModal();
       $("briefing-modal").classList.add("hidden");
+      $("kev-modal")?.classList.add("hidden");
+      $("iocs-modal")?.classList.add("hidden");
+      $("adversary-modal")?.classList.add("hidden");
     }
   });
 }
@@ -2901,6 +2939,125 @@ async function handleCreateIoc(e) {
   $("ioc-confidence").value = "85";
   await Promise.all([loadIocs(), loadStats()]);
   showBanner("Added contextual expiring IOC.");
+}
+
+/* ---- CISA KEV Catalog Modal ---- */
+
+let kevCatalogCache = { total_kev: 0, cves: [], bulletins: [] };
+
+async function openKevModal() {
+  $("kev-modal").classList.remove("hidden");
+  await loadKevCatalog();
+}
+
+async function loadKevCatalog() {
+  const sort = $("kev-sort")?.value || "recent";
+  kevCatalogCache = await apiFetch(`/api/kev?sort=${encodeURIComponent(sort)}&limit=250`);
+  renderKevCatalog();
+}
+
+function renderKevCatalog() {
+  const bulletinsSec = $("kev-bulletins-section");
+  const bulletinsList = $("kev-bulletins-list");
+  const bulletins = kevCatalogCache.bulletins || [];
+  if (bulletins.length && bulletinsSec && bulletinsList) {
+    bulletinsSec.classList.remove("hidden");
+    bulletinsList.innerHTML = bulletins
+      .slice(0, 6)
+      .map(
+        (b) => `
+        <div class="kev-bulletin-card">
+          <a class="kev-bulletin-title" href="${escapeHtml(b.url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(b.title)}</a>
+          <div class="mono-meta">
+            ${escapeHtml(formatShortDate(b.published_at))} • ${(b.cves || []).length} ${(b.cves || []).length === 1 ? "CVE" : "CVEs"} referenced
+          </div>
+        </div>`
+      )
+      .join("");
+  } else if (bulletinsSec) {
+    bulletinsSec.classList.add("hidden");
+  }
+
+  const q = ($("kev-search")?.value || "").trim().toLowerCase();
+  const ransomOnly = Boolean($("kev-ransomware-only")?.checked);
+  const items = (kevCatalogCache.cves || []).filter((c) => {
+    if (ransomOnly && String(c.kev_ransomware_use || "").toLowerCase() !== "known") return false;
+    if (!q) return true;
+    return [c.cve_id, c.vuln_name, c.description, c.kev_date_added, c.kev_due_date, c.cluster_title]
+      .filter(Boolean)
+      .join(" ")
+      .toLowerCase()
+      .includes(q);
+  });
+
+  const countEl = $("kev-count-summary");
+  if (countEl) {
+    countEl.textContent = `Showing ${items.length} of ${kevCatalogCache.total_kev || items.length} CISA KEV catalog vulnerabilities`;
+  }
+
+  const wrap = $("kev-table-wrap");
+  if (!wrap) return;
+  if (!items.length) {
+    wrap.innerHTML = `<div class="empty-state" style="padding:28px"><p>No CISA KEV entries match your current filter.</p></div>`;
+    return;
+  }
+
+  wrap.innerHTML = `
+    <table class="data-table">
+      <thead>
+        <tr>
+          <th>CVE / Vulnerability</th>
+          <th>Date Added</th>
+          <th>Due Date</th>
+          <th>Ransomware</th>
+          <th>CVSS / EPSS</th>
+          <th>Links</th>
+        </tr>
+      </thead>
+      <tbody>
+        ${items
+          .map((c) => {
+            const cvss = c.cvss_score !== null && c.cvss_score !== undefined ? c.cvss_score.toFixed(1) : "—";
+            const epss = c.epss_score !== null && c.epss_score !== undefined ? `${(c.epss_score * 100).toFixed(1)}%` : "—";
+            const isRansom = String(c.kev_ransomware_use || "").toLowerCase() === "known";
+            const cisaUrl = `https://www.cisa.gov/known-exploited-vulnerabilities-catalog?search_api_fulltext=${encodeURIComponent(c.cve_id)}`;
+            return `
+              <tr>
+                <td>
+                  <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+                    <span class="pill pill-cve">${escapeHtml(c.cve_id)}</span>
+                    ${c.vuln_name ? `<strong style="font-size:12.5px;color:var(--text-primary)">${escapeHtml(c.vuln_name)}</strong>` : ""}
+                  </div>
+                  ${c.description ? `<div class="muted-text" style="margin-top:4px;font-size:11.5px;max-width:460px">${escapeHtml(c.description.slice(0, 180))}${c.description.length > 180 ? "…" : ""}</div>` : ""}
+                </td>
+                <td class="mono-meta" style="white-space:nowrap">${escapeHtml(c.kev_date_added || "—")}</td>
+                <td class="mono-meta" style="white-space:nowrap">${escapeHtml(c.kev_due_date || "—")}</td>
+                <td>
+                  ${isRansom ? `<span class="kev-pill">KNOWN</span>` : `<span class="muted-text">${escapeHtml(c.kev_ransomware_use || "Unknown")}</span>`}
+                </td>
+                <td class="mono-meta" style="white-space:nowrap">
+                  <div>CVSS ${escapeHtml(cvss)}</div>
+                  <div>EPSS ${escapeHtml(epss)}</div>
+                </td>
+                <td style="white-space:nowrap">
+                  <div style="display:flex;gap:6px;flex-wrap:wrap">
+                    <a class="btn btn-ghost btn-sm" href="${cisaUrl}" target="_blank" rel="noopener noreferrer">CISA ↗</a>
+                    ${c.cluster_id ? `<button class="btn btn-secondary btn-sm" type="button" data-kev-cluster="${c.cluster_id}">Cluster →</button>` : ""}
+                  </div>
+                </td>
+              </tr>`;
+          })
+          .join("")}
+      </tbody>
+    </table>`;
+
+  wrap.querySelectorAll("button[data-kev-cluster]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const cid = Number(btn.dataset.kevCluster);
+      $("kev-modal").classList.add("hidden");
+      openClusterDrawer(cid);
+    });
+  });
 }
 
 async function bootstrapApp() {

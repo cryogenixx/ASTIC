@@ -154,6 +154,8 @@ def export_static_site(
         encoding="utf-8",
     )
     (api_dir / "hunts.json").write_text(json.dumps(hunts_by_cluster, indent=2), encoding="utf-8")
+    kev_catalog = db.get_kev_catalog(sort="recent", limit=200)
+    (api_dir / "kev.json").write_text(json.dumps(kev_catalog, indent=2), encoding="utf-8")
 
     # 4. Write direct downloadable Markdown / HTML / MISP files
     digests_dir = out_dir / "digests"

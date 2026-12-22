@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterator
+from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
 from .config import settings
 from .default_feeds import DEFAULT_FEEDS
@@ -35,9 +37,44 @@ from .models import (
     UserOut,
 )
 
+TRACKING_QUERY_PREFIXES = ("utm_", "mc_", "fbclid", "gclid", "msclkid", "ref", "source", "ocid", "mkt_tok")
+
 
 def utc_now_iso() -> str:
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+def normalize_article_title(title: str | None) -> str:
+    return re.sub(r"\s+", " ", (title or "")).strip().lower()
+
+
+def canonicalize_article_url(url: str | None) -> str:
+    """Normalize article URL by lowercasing scheme/host and stripping fragments & tracking query params."""
+    raw = (url or "").strip()
+    if not raw:
+        return ""
+    try:
+        parsed = urlparse(raw)
+        if not parsed.scheme or not parsed.netloc:
+            return raw.rstrip("/").lower()
+        clean_params = [
+            (k, v)
+            for k, v in parse_qsl(parsed.query, keep_blank_values=False)
+            if not any(k.lower().startswith(p) for p in TRACKING_QUERY_PREFIXES)
+        ]
+        clean_path = parsed.path.rstrip("/") or "/"
+        return urlunparse(
+            (
+                parsed.scheme.lower(),
+                parsed.netloc.lower(),
+                clean_path,
+                "",
+                urlencode(clean_params),
+                "",
+            )
+        )
+    except Exception:
+        return raw.rstrip("/").lower()
 
 
 SCHEMA_SQL = """
@@ -181,6 +218,16 @@ CREATE TABLE IF NOT EXISTS articles (
     FOREIGN KEY(source_id) REFERENCES sources(id) ON DELETE CASCADE,
     FOREIGN KEY(cluster_id) REFERENCES clusters(id) ON DELETE SET NULL
 );
+
+CREATE TABLE IF NOT EXISTS cluster_articles (
+    cluster_id INTEGER NOT NULL,
+    article_id INTEGER NOT NULL,
+    PRIMARY KEY (cluster_id, article_id),
+    FOREIGN KEY(cluster_id) REFERENCES clusters(id) ON DELETE CASCADE,
+    FOREIGN KEY(article_id) REFERENCES articles(id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_cluster_articles_article ON cluster_articles(article_id);
 
 CREATE TABLE IF NOT EXISTS alert_rules (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -623,13 +670,46 @@ class Database:
     # ---- Articles ----
 
     def upsert_article(self, article: dict[str, Any]) -> tuple[int, bool]:
-        """Insert an article if new; returns (article_id, is_new)."""
+        """Insert an article if new (deduping on external_id, canonical URL, or normalized title per source); returns (article_id, is_new)."""
+        norm_title = normalize_article_title(article.get("title"))
+        canon_url = canonicalize_article_url(article.get("url"))
+
         with self.connect() as conn:
             existing = conn.execute(
-                "SELECT id FROM articles WHERE source_id = ? AND external_id = ?",
+                "SELECT id, summary, published_at FROM articles WHERE source_id = ? AND external_id = ?",
                 (article["source_id"], article["external_id"]),
             ).fetchone()
+
+            if not existing and (canon_url or len(norm_title) >= 12):
+                src_row = conn.execute("SELECT url FROM sources WHERE id = ?", (article["source_id"],)).fetchone()
+                src_canon = canonicalize_article_url(src_row["url"]) if src_row else ""
+                candidates = conn.execute(
+                    """
+                    SELECT id, title, url, summary, published_at
+                    FROM articles
+                    WHERE source_id = ?
+                    ORDER BY id DESC
+                    LIMIT 250
+                    """,
+                    (article["source_id"],),
+                ).fetchall()
+                for cand in candidates:
+                    if len(norm_title) >= 12 and normalize_article_title(cand["title"]) == norm_title:
+                        existing = cand
+                        break
+                    if (
+                        canon_url
+                        and canon_url != src_canon
+                        and canonicalize_article_url(cand["url"]) == canon_url
+                    ):
+                        existing = cand
+                        break
+
             if existing:
+                summary_val = article["summary"] or existing["summary"] or ""
+                pub_val = article["published_at"]
+                if existing["published_at"] and existing["published_at"] < pub_val:
+                    pub_val = existing["published_at"]
                 conn.execute(
                     """
                     UPDATE articles
@@ -641,8 +721,8 @@ class Database:
                     (
                         article["title"],
                         article["url"],
-                        article["summary"],
-                        article["published_at"],
+                        summary_val,
+                        pub_val,
                         json.dumps(article["cves"]),
                         json.dumps(article["mitre_techniques"]),
                         json.dumps(article["attack_vectors"]),
@@ -679,6 +759,52 @@ class Database:
                 ),
             )
             return int(cur.lastrowid), True
+
+    def dedupe_articles(self) -> int:
+        """Remove duplicate article rows within the same source caused by rotating RSS GUIDs or tracking URLs."""
+        with self.connect() as conn:
+            src_urls = {
+                int(r["id"]): canonicalize_article_url(r["url"])
+                for r in conn.execute("SELECT id, url FROM sources").fetchall()
+            }
+            rows = conn.execute(
+                """
+                SELECT id, source_id, title, url, summary, published_at, fetched_at
+                FROM articles
+                ORDER BY source_id ASC, LENGTH(summary) DESC, fetched_at DESC, id DESC
+                """
+            ).fetchall()
+
+            seen_title: set[tuple[int, str]] = set()
+            seen_url: set[tuple[int, str]] = set()
+            delete_ids: list[int] = []
+
+            for r in rows:
+                sid = int(r["source_id"])
+                ntitle = normalize_article_title(r["title"])
+                curl = canonicalize_article_url(r["url"])
+                src_canon = src_urls.get(sid, "")
+
+                is_dup = False
+                if len(ntitle) >= 12 and (sid, ntitle) in seen_title:
+                    is_dup = True
+                if curl and curl != src_canon and (sid, curl) in seen_url:
+                    is_dup = True
+
+                if is_dup:
+                    delete_ids.append(int(r["id"]))
+                else:
+                    if len(ntitle) >= 12:
+                        seen_title.add((sid, ntitle))
+                    if curl and curl != src_canon:
+                        seen_url.add((sid, curl))
+
+            if delete_ids:
+                for i in range(0, len(delete_ids), 200):
+                    chunk = delete_ids[i : i + 200]
+                    placeholders = ",".join("?" for _ in chunk)
+                    conn.execute(f"DELETE FROM articles WHERE id IN ({placeholders})", chunk)
+            return len(delete_ids)
 
     def _row_to_article(self, row: sqlite3.Row) -> ArticleOut:
         return ArticleOut(
@@ -823,25 +949,100 @@ class Database:
                 ).fetchall()
             return {r["cve_id"]: self._row_to_cve(r) for r in rows}
 
-    def list_cves(self, *, kev_only: bool = False, limit: int = 100) -> list[CveEnrichment]:
+    def list_cves(self, *, kev_only: bool = False, sort: str = "priority", limit: int = 100) -> list[CveEnrichment]:
         where = "WHERE in_kev = 1" if kev_only else ""
+        if sort == "recent":
+            order_by = "kev_date_added DESC NULLS LAST, cvss_score DESC NULLS LAST, epss_score DESC NULLS LAST"
+        elif sort == "cvss":
+            order_by = "cvss_score DESC NULLS LAST, epss_score DESC NULLS LAST, kev_date_added DESC NULLS LAST"
+        else:
+            order_by = "in_kev DESC, epss_score DESC NULLS LAST, cvss_score DESC NULLS LAST"
         with self.connect() as conn:
             rows = conn.execute(
                 f"""
                 SELECT * FROM cves
                 {where}
-                ORDER BY in_kev DESC, epss_score DESC NULLS LAST, cvss_score DESC NULLS LAST
+                ORDER BY {order_by}
                 LIMIT ?
                 """,
                 (limit,),
             ).fetchall()
             return [self._row_to_cve(r) for r in rows]
 
+    def list_cisa_kev_bulletins(self, *, limit: int = 25) -> list[ArticleOut]:
+        """Return recent CISA 'Adds ... Known Exploited Vulnerabilities to Catalog' summary bulletins."""
+        with self.connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT a.*, s.name AS source_name, s.category AS source_category
+                FROM articles a
+                JOIN sources s ON s.id = a.source_id
+                WHERE LOWER(a.title) LIKE 'cisa adds %'
+                  AND LOWER(a.title) LIKE '%known exploited%'
+                ORDER BY a.published_at DESC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+            return [self._row_to_article(r) for r in rows]
+
+    def get_kev_catalog(self, *, sort: str = "recent", limit: int = 200) -> dict[str, Any]:
+        """Return CISA KEV catalog additions (linked to active clusters) and CISA KEV release bulletins."""
+        from .extraction import CVE_PATTERN, sort_cves_newest_first
+
+        kev_cves = self.list_cves(kev_only=True, sort=sort, limit=limit)
+        bulletins_raw = self.list_cisa_kev_bulletins(limit=20)
+
+        # Map each CVE ID -> best matching active cluster (preferring focused single-CVE cluster)
+        cluster_by_cve: dict[str, tuple[int, str, int]] = {}
+        with self.connect() as conn:
+            c_rows = conn.execute(
+                "SELECT id, title, cves_json FROM clusters ORDER BY priority_score DESC"
+            ).fetchall()
+            for r in c_rows:
+                c_list = json.loads(r["cves_json"] or "[]")
+                for cid in c_list:
+                    key = str(cid).upper()
+                    existing = cluster_by_cve.get(key)
+                    if existing is None or (len(c_list) == 1 and existing[2] > 1):
+                        cluster_by_cve[key] = (int(r["id"]), str(r["title"]), len(c_list))
+
+        cve_items: list[dict[str, Any]] = []
+        for enr in kev_cves:
+            item = enr.model_dump()
+            linked = cluster_by_cve.get(enr.cve_id.upper())
+            item["cluster_id"] = linked[0] if linked else None
+            item["cluster_title"] = linked[1] if linked else None
+            cve_items.append(item)
+
+        bulletin_items: list[dict[str, Any]] = []
+        for art in bulletins_raw:
+            raw_cves = {c.upper() for c in art.cves}
+            raw_cves.update(m.upper() for m in CVE_PATTERN.findall(f"{art.title} {art.summary} {art.url}"))
+            bulletin_items.append(
+                {
+                    "id": art.id,
+                    "title": art.title,
+                    "url": art.url,
+                    "summary": art.summary,
+                    "published_at": art.published_at,
+                    "source_name": art.source_name,
+                    "cves": sort_cves_newest_first(raw_cves),
+                }
+            )
+
+        return {
+            "total_kev": len(cve_items),
+            "cves": cve_items,
+            "bulletins": bulletin_items,
+        }
+
     # ---- Clusters ----
 
     def replace_clusters(self, cluster_records: list[dict[str, Any]]) -> int:
-        """Rebuild cluster assignments atomically."""
+        """Rebuild cluster assignments atomically (including many-to-many cluster_articles links)."""
         with self.connect() as conn:
+            conn.execute("DELETE FROM cluster_articles")
             conn.execute("UPDATE articles SET cluster_id = NULL")
             conn.execute("DELETE FROM clusters")
             for rec in cluster_records:
@@ -880,11 +1081,15 @@ class Database:
                     ),
                 )
                 cluster_id = int(cur.lastrowid)
-                article_ids = rec["article_ids"]
+                article_ids = list(dict.fromkeys(rec["article_ids"]))
                 if article_ids:
+                    conn.executemany(
+                        "INSERT OR IGNORE INTO cluster_articles (cluster_id, article_id) VALUES (?, ?)",
+                        [(cluster_id, aid) for aid in article_ids],
+                    )
                     placeholders = ",".join("?" for _ in article_ids)
                     conn.execute(
-                        f"UPDATE articles SET cluster_id = ? WHERE id IN ({placeholders})",
+                        f"UPDATE articles SET cluster_id = COALESCE(cluster_id, ?) WHERE id IN ({placeholders})",
                         [cluster_id, *article_ids],
                     )
         return len(cluster_records)
@@ -903,20 +1108,39 @@ class Database:
         if include_articles:
             placeholders = ",".join("?" for _ in cluster_ids)
             with self.connect() as conn:
-                a_rows = conn.execute(
+                ca_rows = conn.execute(
                     f"""
-                    SELECT a.*, s.name AS source_name, s.category AS source_category
-                    FROM articles a
+                    SELECT ca.cluster_id AS link_cluster_id, a.*, s.name AS source_name, s.category AS source_category
+                    FROM cluster_articles ca
+                    JOIN articles a ON a.id = ca.article_id
                     JOIN sources s ON s.id = a.source_id
-                    WHERE a.cluster_id IN ({placeholders})
+                    WHERE ca.cluster_id IN ({placeholders})
                     ORDER BY a.published_at DESC
                     """,
                     cluster_ids,
                 ).fetchall()
-                for ar in a_rows:
-                    art = self._row_to_article(ar)
-                    if art.cluster_id is not None:
-                        articles_by_cluster[art.cluster_id].append(art)
+                if ca_rows:
+                    for ar in ca_rows:
+                        art = self._row_to_article(ar)
+                        link_cid = int(ar["link_cluster_id"])
+                        art.cluster_id = link_cid
+                        articles_by_cluster[link_cid].append(art)
+                else:
+                    # Legacy fallback before cluster_articles is populated
+                    a_rows = conn.execute(
+                        f"""
+                        SELECT a.*, s.name AS source_name, s.category AS source_category
+                        FROM articles a
+                        JOIN sources s ON s.id = a.source_id
+                        WHERE a.cluster_id IN ({placeholders})
+                        ORDER BY a.published_at DESC
+                        """,
+                        cluster_ids,
+                    ).fetchall()
+                    for ar in a_rows:
+                        art = self._row_to_article(ar)
+                        if art.cluster_id is not None:
+                            articles_by_cluster[art.cluster_id].append(art)
 
         result: list[ClusterOut] = []
         for r in rows:
