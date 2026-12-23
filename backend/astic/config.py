@@ -24,6 +24,9 @@ class Settings:
     vulncheck_api_key: str | None = None
     greynoise_api_key: str | None = None
     otx_api_key: str | None = None
+    abuseipdb_api_key: str | None = None
+    crowdsec_api_key: str | None = None
+    malpedia_api_key: str | None = None
     llm_api_key: str | None = None
     llm_base_url: str = "https://api.openai.com/v1"
     llm_model: str = "gpt-4o-mini"
@@ -86,6 +89,9 @@ class Settings:
             vulncheck_api_key=os.environ.get("ASTIC_VULNCHECK_API_KEY") or os.environ.get("VULNCHECK_API_KEY"),
             greynoise_api_key=os.environ.get("ASTIC_GREYNOISE_API_KEY") or os.environ.get("GREYNOISE_API_KEY"),
             otx_api_key=os.environ.get("ASTIC_OTX_API_KEY") or os.environ.get("OTX_API_KEY"),
+            abuseipdb_api_key=os.environ.get("ASTIC_ABUSEIPDB_API_KEY") or os.environ.get("ABUSEIPDB_API_KEY"),
+            crowdsec_api_key=os.environ.get("ASTIC_CROWDSEC_API_KEY") or os.environ.get("CROWDSEC_API_KEY"),
+            malpedia_api_key=os.environ.get("ASTIC_MALPEDIA_API_KEY") or os.environ.get("MALPEDIA_API_KEY"),
             llm_api_key=os.environ.get("ASTIC_LLM_API_KEY") or os.environ.get("OPENAI_API_KEY"),
             llm_base_url=os.environ.get("ASTIC_LLM_BASE_URL", "https://api.openai.com/v1"),
             llm_model=os.environ.get("ASTIC_LLM_MODEL", "gpt-4o-mini"),

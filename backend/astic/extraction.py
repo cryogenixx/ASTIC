@@ -306,6 +306,11 @@ class ExtractedEntities:
     threat_actors: list[str]
     vendors: list[str]
     exploit_signals: list[str]
+    malware_families: list[str] | None = None
+
+    def __post_init__(self) -> None:
+        if self.malware_families is None:
+            self.malware_families = []
 
 
 def clean_html(text: str | None) -> str:
@@ -500,6 +505,10 @@ def extract_entities(
         if any(kw in text_only for kw in keywords):
             actors.append(actor)
 
+    from .malware_families import match_malware_families
+
+    malware_families = match_malware_families(f"{title} {summary}", max_matches=8)
+
     # Exploit maturity signals (guarded against common negations like "no public exploitation")
     negation_prefixes = ("no ", "not ", "without ", "no known ", "no evidence of ", "no reports of ")
 
@@ -531,4 +540,5 @@ def extract_entities(
         threat_actors=actors[:5],
         vendors=vendors[:5],
         exploit_signals=signals,
+        malware_families=malware_families,
     )

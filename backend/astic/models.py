@@ -26,7 +26,16 @@ FeedType = Literal[
     "malwarebazaar_json",
     "malwarebazaar_csv",
     "text_ip_list",
+    "text_domain_list",
     "text_url_list",
+    "ipsum_text",
+    "honeylabs_json",
+    "feodo_json",
+    "sslbl_csv",
+    "dshield_blocklist",
+    "spamhaus_drop_json",
+    "taxii2",
+    "stix2_json",
     "k8s_cve_json",
     "apple_security_html",
     "broadcom_vmsa_json",
@@ -71,6 +80,22 @@ EXPLOIT_MATURITY_RANK: dict[str, int] = {
 }
 
 
+class SourceQualityOut(BaseModel):
+    grade: Literal["A", "B", "C", "D", "F"] = "B"
+    score: float = 80.0
+    freshness_status: str = "never_fetched"
+    reliability_pct: float = 100.0
+    consecutive_failures: int = 0
+    corroboration_rate: float = 0.0
+    corroborated_items: int = 0
+    unique_only_items: int = 0
+    noise_ratio: float = 0.0
+    raw_items_seen: int = 0
+    strict_gate_dropped: int = 0
+    last_new_item_at: str | None = None
+    notes: list[str] = Field(default_factory=list)
+
+
 class SourceBase(BaseModel):
     name: str = Field(..., min_length=1, max_length=160)
     url: str = Field(..., min_length=8, max_length=1024)
@@ -80,10 +105,12 @@ class SourceBase(BaseModel):
     trust_weight: float = Field(default=1.0, ge=0.2, le=2.0)
     poll_interval_minutes: int = Field(default=60, ge=5, le=1440)
     tags: list[str] = Field(default_factory=list)
+    taxii_collection_id: str | None = Field(default=None, max_length=256)
+    auth_header_name: str | None = Field(default=None, max_length=128)
 
 
 class SourceCreate(SourceBase):
-    pass
+    auth_secret: str | None = Field(default=None, max_length=512)
 
 
 class SourceUpdate(BaseModel):
@@ -95,6 +122,9 @@ class SourceUpdate(BaseModel):
     trust_weight: float | None = Field(default=None, ge=0.2, le=2.0)
     poll_interval_minutes: int | None = Field(default=None, ge=5, le=1440)
     tags: list[str] | None = None
+    taxii_collection_id: str | None = Field(default=None, max_length=256)
+    auth_header_name: str | None = Field(default=None, max_length=128)
+    auth_secret: str | None = Field(default=None, max_length=512)
 
 
 class SourceOut(SourceBase):
@@ -103,6 +133,8 @@ class SourceOut(SourceBase):
     last_status: str | None = None
     last_error: str | None = None
     article_count: int = 0
+    has_auth: bool = False
+    quality: SourceQualityOut | None = None
     created_at: str
 
 
@@ -150,6 +182,7 @@ class ArticleOut(BaseModel):
     mitre_techniques: list[str] = Field(default_factory=list)
     attack_vectors: list[str] = Field(default_factory=list)
     threat_actors: list[str] = Field(default_factory=list)
+    malware_families: list[str] = Field(default_factory=list)
     vendors: list[str] = Field(default_factory=list)
     exploit_signals: list[str] = Field(default_factory=list)
     cluster_id: int | None = None
@@ -178,6 +211,19 @@ class ThreatActorProfileOut(BaseModel):
     source: str = "ETDA Threat Group Cards"
 
 
+class MalwareFamilyProfileOut(BaseModel):
+    name: str
+    common_name: str
+    aliases: list[str] = Field(default_factory=list)
+    platform: str = "multi"
+    actors: list[str] = Field(default_factory=list)
+    description: str = ""
+    references: list[str] = Field(default_factory=list)
+    malpedia_url: str = ""
+    yara_url: str | None = None
+    source: str = "Malpedia (MISP Galaxy)"
+
+
 class ClusterRelevanceOut(BaseModel):
     profile_id: int | None = None
     profile_name: str
@@ -199,6 +245,8 @@ class ClusterOut(BaseModel):
     mitre_details: list[MitreTechniqueOut] = Field(default_factory=list)
     threat_actors: list[str] = Field(default_factory=list)
     actor_profiles: list[ThreatActorProfileOut] = Field(default_factory=list)
+    malware_families: list[str] = Field(default_factory=list)
+    malware_profiles: list[MalwareFamilyProfileOut] = Field(default_factory=list)
     vendors: list[str] = Field(default_factory=list)
     max_cvss: float | None = None
     max_epss: float | None = None
@@ -218,6 +266,9 @@ class ClusterOut(BaseModel):
 class FeedTestRequest(BaseModel):
     url: HttpUrl
     feed_type: FeedType = "rss"
+    taxii_collection_id: str | None = None
+    auth_header_name: str | None = None
+    auth_secret: str | None = None
 
 
 class FeedTestResponse(BaseModel):
@@ -313,6 +364,8 @@ class DigestAnalytics(BaseModel):
     trending_vendors: list[TrendItem] = Field(default_factory=list)
     trending_actors: list[TrendItem] = Field(default_factory=list)
     highlights: list[str] = Field(default_factory=list)
+    unhealthy_sources: list[dict[str, Any]] = Field(default_factory=list)
+    stale_sources: list[dict[str, Any]] = Field(default_factory=list)
 
 
 class BriefingRequest(BaseModel):
@@ -578,17 +631,19 @@ class OktaTestResponse(BaseModel):
 
 # ---- Expiring IOCs, Adversary Activity & Draft CQL Hunt Models ----
 
-IOCType = Literal["sha256", "md5", "sha1", "ip", "domain", "url"]
+IOCType = Literal["sha256", "md5", "sha1", "ip", "cidr", "domain", "url", "ja3"]
 IOCStatus = Literal["active", "expired", "revoked"]
 
 # Pyramid of Pain default TTLs (short-lived ephemeral indicators decay fast)
 IOC_DEFAULT_TTL_DAYS: dict[str, int] = {
     "ip": 7,
+    "cidr": 14,
     "url": 14,
     "sha256": 30,
     "sha1": 30,
     "md5": 30,
     "domain": 30,
+    "ja3": 30,
 }
 
 IOC_PYRAMID_LEVEL: dict[str, tuple[int, str]] = {
@@ -596,8 +651,10 @@ IOC_PYRAMID_LEVEL: dict[str, tuple[int, str]] = {
     "sha1": (1, "Hash Values (Trivial)"),
     "md5": (1, "Hash Values (Trivial)"),
     "ip": (2, "IP Addresses (Easy)"),
+    "cidr": (2, "IP Ranges / CIDRs (Easy)"),
     "domain": (3, "Domain Names (Simple)"),
     "url": (3, "Network / URL Artifacts (Simple)"),
+    "ja3": (4, "Network / Host Artifacts (Annoying)"),
 }
 
 
@@ -630,6 +687,8 @@ class IOCOut(BaseModel):
     attack_vector: str | None = None
     mitre_techniques: list[str] = Field(default_factory=list)
     source_name: str
+    corroborating_sources: list[str] = Field(default_factory=list)
+    corroboration_count: int = 1
     reference_url: str | None = None
     cluster_id: int | None = None
     tags: list[str] = Field(default_factory=list)
@@ -640,6 +699,21 @@ class IOCOut(BaseModel):
     status: IOCStatus = "active"
     is_expired: bool = False
     enrichment: dict[str, Any] = Field(default_factory=dict)
+
+
+class StixImportRequest(BaseModel):
+    bundle: dict[str, Any]
+    source_name: str = Field(default="STIX 2.1 Import", min_length=1, max_length=160)
+
+
+class StixImportResult(BaseModel):
+    objects_parsed: int = 0
+    iocs_imported: int = 0
+    iocs_dropped_allowlist: int = 0
+    actors_imported: int = 0
+    malware_imported: int = 0
+    cves_linked: list[str] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)
 
 
 class RansomwareVictimCreate(BaseModel):

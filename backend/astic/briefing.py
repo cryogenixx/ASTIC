@@ -269,52 +269,66 @@ def render_markdown_briefing(
     lines.extend(["---", ""])
 
     if not clusters:
-        lines.append("_No threat clusters matched the selected digest criteria._")
-        return "\n".join(lines)
-
-    lines.extend(
-        [
-            "## Executive Triage Matrix",
-            "",
-            "| Tier | Score | Cluster | Attack Vector | CVSS | EPSS | Exploit Maturity | Sources |",
-            "| :--- | :---: | :--- | :--- | :---: | :---: | :--- | :---: |",
-        ]
-    )
-    for c in clusters:
-        cvss_str = f"{c.max_cvss:.1f}" if c.max_cvss is not None else "—"
-        epss_str = f"{c.max_epss * 100:.1f}%" if c.max_epss is not None else "—"
-        mat_str = EXPLOIT_MATURITY_LABELS.get(c.exploit_maturity, c.exploit_maturity)
-        title_safe = c.title.replace("|", "\\|")
-        lines.append(
-            f"| **{c.severity_tier.upper()}** | {c.priority_score:.0f} | {title_safe} | "
-            f"{c.primary_attack_vector} | {cvss_str} | {epss_str} | {mat_str} | {c.source_count} |"
+        lines.extend(["_No threat clusters matched the selected digest criteria._", ""])
+    else:
+        lines.extend(
+            [
+                "## Executive Triage Matrix",
+                "",
+                "| Tier | Score | Cluster | Attack Vector | CVSS | EPSS | Exploit Maturity | Sources |",
+                "| :--- | :---: | :--- | :--- | :---: | :---: | :--- | :---: |",
+            ]
         )
+        for c in clusters:
+            cvss_str = f"{c.max_cvss:.1f}" if c.max_cvss is not None else "—"
+            epss_str = f"{c.max_epss * 100:.1f}%" if c.max_epss is not None else "—"
+            mat_str = EXPLOIT_MATURITY_LABELS.get(c.exploit_maturity, c.exploit_maturity)
+            title_safe = c.title.replace("|", "\\|")
+            lines.append(
+                f"| **{c.severity_tier.upper()}** | {c.priority_score:.0f} | {title_safe} | "
+                f"{c.primary_attack_vector} | {cvss_str} | {epss_str} | {mat_str} | {c.source_count} |"
+            )
 
-    lines.extend(["", "## Detailed Threat Clusters", ""])
-    for idx, c in enumerate(clusters, 1):
-        cats = ", ".join(CATEGORY_LABELS.get(cat, cat) for cat in c.categories)
-        lines.append(f"### {idx}. [{c.severity_tier.upper()}] {c.title}")
-        lines.append("")
-        lines.append(f"> {_format_scores(c)}")
-        lines.append("")
-        lines.append(f"- **Primary Attack Vector:** {c.primary_attack_vector}")
-        lines.append(f"- **Categories:** {cats}")
-        if c.cves:
-            lines.append(f"- **CVEs:** {', '.join(f'`{cid}`' for cid in c.cves)}")
-        if c.mitre_techniques:
-            lines.append(f"- **MITRE ATT&CK:** {', '.join(f'`{t}`' for t in c.mitre_techniques)}")
-        if c.vendors:
-            lines.append(f"- **Vendors / Platforms:** {', '.join(c.vendors)}")
-        if c.threat_actors:
-            lines.append(f"- **Threat Actors / Malware:** {', '.join(c.threat_actors)}")
-        lines.append("")
-        lines.append(c.summary)
-        lines.append("")
-        if c.articles:
-            lines.append("**Corroborating Sources:**")
-            for art in c.articles[:6]:
-                lines.append(f"- [{art.source_name}] [{art.title}]({art.url}) ({art.published_at[:10]})")
+        lines.extend(["", "## Detailed Threat Clusters", ""])
+        for idx, c in enumerate(clusters, 1):
+            cats = ", ".join(CATEGORY_LABELS.get(cat, cat) for cat in c.categories)
+            lines.append(f"### {idx}. [{c.severity_tier.upper()}] {c.title}")
             lines.append("")
+            lines.append(f"> {_format_scores(c)}")
+            lines.append("")
+            lines.append(f"- **Primary Attack Vector:** {c.primary_attack_vector}")
+            lines.append(f"- **Categories:** {cats}")
+            if c.cves:
+                lines.append(f"- **CVEs:** {', '.join(f'`{cid}`' for cid in c.cves)}")
+            if c.mitre_techniques:
+                lines.append(f"- **MITRE ATT&CK:** {', '.join(f'`{t}`' for t in c.mitre_techniques)}")
+            if c.vendors:
+                lines.append(f"- **Vendors / Platforms:** {', '.join(c.vendors)}")
+            if c.threat_actors:
+                lines.append(f"- **Threat Actors / Malware:** {', '.join(c.threat_actors)}")
+            lines.append("")
+            lines.append(c.summary)
+            lines.append("")
+            if c.articles:
+                lines.append("**Corroborating Sources:**")
+                for art in c.articles[:6]:
+                    lines.append(f"- [{art.source_name}] [{art.title}]({art.url}) ({art.published_at[:10]})")
+                lines.append("")
+
+    if analytics and (analytics.unhealthy_sources or analytics.stale_sources):
+        lines.extend(["---", "", "## Feed Health & Staleness Watch", ""])
+        for u in analytics.unhealthy_sources:
+            err_note = f" — `{u['error'][:100]}`" if u.get("error") else ""
+            lines.append(
+                f"- **[Grade {u['grade']}] {u['name']}**: {u['freshness']} "
+                f"({u.get('consecutive_failures', 0)} consecutive failure(s)){err_note}"
+            )
+        for st in analytics.stale_sources:
+            last_dt = (st.get("last_new_item_at") or "unknown")[:10]
+            lines.append(
+                f"- **[Stale • Grade {st['grade']}] {st['name']}**: No new items since `{last_dt}`"
+            )
+        lines.append("")
 
     return "\n".join(lines).strip() + "\n"
 
@@ -453,6 +467,19 @@ def render_html_email_briefing(
 
       <h2 style="margin:0 0 12px;font-size:14px;text-transform:uppercase;letter-spacing:0.06em;color:#475569;">Prioritized Threat Clusters ({len(clusters)})</h2>
       {''.join(cluster_cards) if cluster_cards else '<p style="color:#64748b;font-size:13.5px;">No threat clusters matched this digest window.</p>'}
+      {''.join([
+          '<h2 style="margin:18px 0 8px;font-size:13px;text-transform:uppercase;letter-spacing:0.06em;color:#92400e;">Feed Health &amp; Staleness Watch</h2>',
+          '<ul style="margin:0 0 8px;padding-left:18px;font-size:12.5px;color:#334155;">',
+          *[
+              f'<li style="margin:0 0 4px;"><strong>[Grade {esc(str(u["grade"]))}] {esc(str(u["name"]))}</strong> — {esc(str(u["freshness"]))} ({int(u.get("consecutive_failures") or 0)} consecutive failure(s))</li>'
+              for u in analytics.unhealthy_sources
+          ],
+          *[
+              f'<li style="margin:0 0 4px;"><strong>[Stale • Grade {esc(str(s["grade"]))}] {esc(str(s["name"]))}</strong> — No new items since {esc(str(s.get("last_new_item_at") or "unknown")[:10])}</li>'
+              for s in analytics.stale_sources
+          ],
+          '</ul>',
+      ]) if (analytics.unhealthy_sources or analytics.stale_sources) else ''}
     </div>
 
     <div style="padding:14px 26px;background:#f8fafc;border-top:1px solid #e2e8f0;font-size:11.5px;color:#64748b;">
@@ -561,10 +588,24 @@ def render_terminal_briefing(
             lines.append(c_text("90", f"      - [{art.source_name}] {art.url}"))
         lines.append("")
 
+    if analytics and (analytics.unhealthy_sources or analytics.stale_sources):
+        lines.append(c_text("1;33", "  FEED HEALTH & STALENESS WATCH:"))
+        for u in analytics.unhealthy_sources[:6]:
+            lines.append(
+                c_text("33", f"    ! [Grade {u['grade']}] {u['name']} ({u['freshness']}, {u.get('consecutive_failures', 0)} fail)")
+            )
+        for st in analytics.stale_sources[:6]:
+            lines.append(
+                c_text("90", f"    • [Stale {st['grade']}] {st['name']} (last new: {(st.get('last_new_item_at') or '—')[:10]})")
+            )
+        lines.append("")
+
     return "\n".join(lines)
 
 
 def generate_briefing(db: Database, req: BriefingRequest) -> BriefingOut:
+    from .feed_quality import get_digest_feed_health_watch
+
     cadence, window_hours = resolve_cadence_and_hours(req.cadence, req.hours)
     now = datetime.now(timezone.utc)
     since_dt = now - timedelta(hours=window_hours)
@@ -600,6 +641,9 @@ def generate_briefing(db: Database, req: BriefingRequest) -> BriefingOut:
         cadence=cadence,
         window_hours=window_hours,
     )
+    unhealthy, stale = get_digest_feed_health_watch(db)
+    analytics.unhealthy_sources = unhealthy
+    analytics.stale_sources = stale
     clusters = current_all[: req.limit]
 
     md_content = render_markdown_briefing(clusters, window_hours=window_hours, analytics=analytics)

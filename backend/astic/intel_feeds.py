@@ -424,12 +424,16 @@ def parse_text_ip_list(
     source_name: str = "Open IP Blocklist",
     source_url: str = "",
     max_items: int = 80,
+    allowlist: Any = None,
+    stats_out: dict[str, int] | None = None,
 ) -> tuple[str, list[dict[str, str]], list[IOCCreate]]:
-    """Parse newline-delimited IPv4 threat lists (e.g. Emerging Threats, CINS Army) into 7-day expiring IOCs."""
+    """Parse newline-delimited IPv4 threat lists (e.g. Emerging Threats, DigitalSide) into 7-day expiring IOCs."""
     text = raw_bytes.decode("utf-8", errors="replace")
     now = utc_now_iso()
     seen: set[str] = set()
     iocs: list[IOCCreate] = []
+    raw_seen = 0
+    dropped = 0
     for line in text.splitlines():
         cleaned = line.split("#", 1)[0].strip()
         if not cleaned:
@@ -443,6 +447,12 @@ def parse_text_ip_list(
         if any(int(o) > 255 for o in octets) or ip in seen:
             continue
         seen.add(ip)
+        raw_seen += 1
+        if allowlist is not None:
+            is_drop, _ = allowlist.should_drop_ioc("ip", ip)
+            if is_drop:
+                dropped += 1
+                continue
         iocs.append(
             IOCCreate(
                 ioc_type="ip",
@@ -460,6 +470,63 @@ def parse_text_ip_list(
         )
         if len(iocs) >= max_items:
             break
+    if stats_out is not None:
+        stats_out["raw_seen"] = raw_seen
+        stats_out["dropped"] = dropped
+    return source_name, [], iocs
+
+
+def parse_text_domain_list(
+    raw_bytes: bytes,
+    *,
+    source_name: str = "Open Domain Threat Feed",
+    source_url: str = "",
+    max_items: int = 100,
+    allowlist: Any = None,
+    stats_out: dict[str, int] | None = None,
+) -> tuple[str, list[dict[str, str]], list[IOCCreate]]:
+    """Parse newline-delimited malicious domain lists (e.g. DigitalSide) with strict allowlist gating."""
+    text = raw_bytes.decode("utf-8", errors="replace")
+    now = utc_now_iso()
+    seen: set[str] = set()
+    iocs: list[IOCCreate] = []
+    raw_seen = 0
+    dropped = 0
+    dom_re = re.compile(r"^(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z]{2,24}$")
+    for line in text.splitlines():
+        cleaned = line.split("#", 1)[0].strip()
+        if not cleaned:
+            continue
+        token = cleaned.split()[-1].strip().lower().rstrip(".")
+        if token in seen or not dom_re.match(token):
+            continue
+        seen.add(token)
+        raw_seen += 1
+        if allowlist is not None:
+            is_drop, _ = allowlist.should_drop_ioc("domain", token)
+            if is_drop:
+                dropped += 1
+                continue
+        iocs.append(
+            IOCCreate(
+                ioc_type="domain",
+                value=token,
+                confidence=74,
+                malware_family="Malicious Domain",
+                attack_vector="C2 & Malware Tradecraft",
+                mitre_techniques=["T1071.001"],
+                source_name=source_name,
+                reference_url=source_url or None,
+                tags=["domain-blocklist", "open-ioc"],
+                first_seen_at=now,
+                ttl_days=14,
+            )
+        )
+        if len(iocs) >= max_items:
+            break
+    if stats_out is not None:
+        stats_out["raw_seen"] = raw_seen
+        stats_out["dropped"] = dropped
     return source_name, [], iocs
 
 
@@ -469,12 +536,16 @@ def parse_text_url_list(
     source_name: str = "Open URL Threat Feed",
     source_url: str = "",
     max_items: int = 80,
+    allowlist: Any = None,
+    stats_out: dict[str, int] | None = None,
 ) -> tuple[str, list[dict[str, str]], list[IOCCreate]]:
     """Parse newline-delimited malicious/phishing URL feeds (e.g. OpenPhish) into 14-day expiring IOCs."""
     text = raw_bytes.decode("utf-8", errors="replace")
     now = utc_now_iso()
     seen: set[str] = set()
     iocs: list[IOCCreate] = []
+    raw_seen = 0
+    dropped = 0
     is_phish = "phish" in source_name.lower() or "openphish" in source_url.lower()
     for line in text.splitlines():
         cleaned = line.strip()
@@ -485,6 +556,12 @@ def parse_text_url_list(
         if cleaned in seen:
             continue
         seen.add(cleaned)
+        raw_seen += 1
+        if allowlist is not None:
+            is_drop, _ = allowlist.should_drop_ioc("url", cleaned, vetted_url_feed=True)
+            if is_drop:
+                dropped += 1
+                continue
         iocs.append(
             IOCCreate(
                 ioc_type="url",
@@ -502,6 +579,483 @@ def parse_text_url_list(
         )
         if len(iocs) >= max_items:
             break
+    if stats_out is not None:
+        stats_out["raw_seen"] = raw_seen
+        stats_out["dropped"] = dropped
+    return source_name, [], iocs
+
+
+def parse_ipsum_text(
+    raw_bytes: bytes,
+    *,
+    source_name: str = "IPsum Consensus Blocklist (≥3 Lists)",
+    source_url: str = "https://raw.githubusercontent.com/stamparm/ipsum/master/ipsum.txt",
+    min_lists: int = 3,
+    max_items: int = 100,
+    allowlist: Any = None,
+    stats_out: dict[str, int] | None = None,
+) -> tuple[str, list[dict[str, str]], list[IOCCreate]]:
+    """Parse stamparm/ipsum tab-delimited IP + hit count list with strict >= min_lists corroboration gate."""
+    text = raw_bytes.decode("utf-8", errors="replace")
+    now = utc_now_iso()
+    seen: set[str] = set()
+    iocs: list[IOCCreate] = []
+    raw_seen = 0
+    dropped = 0
+    for line in text.splitlines():
+        cleaned = line.split("#", 1)[0].strip()
+        if not cleaned:
+            continue
+        parts = cleaned.split()
+        if len(parts) < 2:
+            continue
+        ip = parts[0].strip()
+        try:
+            count = int(parts[1].strip())
+        except ValueError:
+            continue
+        m = IPV4_PORT_RE.match(ip)
+        if not m or ip in seen:
+            continue
+        seen.add(ip)
+        raw_seen += 1
+        if count < min_lists:
+            dropped += 1
+            continue
+        if allowlist is not None:
+            is_drop, _ = allowlist.should_drop_ioc("ip", ip)
+            if is_drop:
+                dropped += 1
+                continue
+        if len(iocs) < max_items:
+            iocs.append(
+                IOCCreate(
+                    ioc_type="ip",
+                    value=ip,
+                    confidence=min(95, 65 + count * 4),
+                    malware_family="Multi-List Consensus Bad IP",
+                    attack_vector="C2 & Malware Tradecraft",
+                    mitre_techniques=["T1595"],
+                    source_name=source_name,
+                    reference_url=source_url,
+                    tags=["ipsum", "consensus-blocklist", f"lists-{count}"],
+                    first_seen_at=now,
+                    ttl_days=7,
+                )
+            )
+    if stats_out is not None:
+        stats_out["raw_seen"] = raw_seen
+        stats_out["dropped"] = dropped
+    return source_name, [], iocs
+
+
+def parse_honeylabs_json(
+    raw_bytes: bytes,
+    *,
+    source_name: str = "HoneyLabs",
+    source_url: str = "",
+    max_items: int = 100,
+    allowlist: Any = None,
+    stats_out: dict[str, int] | None = None,
+) -> tuple[str, list[dict[str, str]], list[IOCCreate]]:
+    """Parse HoneyLabs anonymous JSON feeds (exploiters + malware-infrastructure) and STIX items."""
+    from .malware_families import canonicalize_malware_name
+
+    payload = json.loads(raw_bytes.decode("utf-8", errors="replace"))
+    rows = payload.get("objects", []) if isinstance(payload, dict) else (payload if isinstance(payload, list) else [])
+    iocs: list[IOCCreate] = []
+    raw_seen = 0
+    dropped = 0
+    cve_re = re.compile(r"\bCVE-\d{4}-\d{4,7}\b", re.IGNORECASE)
+
+    for item in rows:
+        if not isinstance(item, dict):
+            continue
+        if item.get("type") == "indicator" and item.get("pattern"):
+            from .stix_taxii import _extract_iocs_from_pattern
+
+            raw_pat_iocs = _extract_iocs_from_pattern(str(item["pattern"]))
+            for itype, ival in raw_pat_iocs:
+                raw_seen += 1
+                if allowlist is not None:
+                    is_drop, _ = allowlist.should_drop_ioc(itype, ival, vetted_url_feed=(itype == "url"))
+                    if is_drop:
+                        dropped += 1
+                        continue
+                if len(iocs) >= max_items:
+                    break
+                labels = [str(lb).lower() for lb in (item.get("labels") or [])]
+                mitre = [lb.split(":", 1)[1].upper() for lb in labels if lb.startswith("mitre-attack:")]
+                fam_raw = next((lb.split(":", 1)[1] for lb in labels if lb.startswith("malware:")), None)
+                iocs.append(
+                    IOCCreate(
+                        ioc_type=itype,  # type: ignore[arg-type]
+                        value=ival,
+                        confidence=int(item.get("confidence") or 80),
+                        malware_family=canonicalize_malware_name(fam_raw),
+                        attack_vector="C2 & Malware Tradecraft",
+                        mitre_techniques=mitre[:6],
+                        source_name=source_name,
+                        reference_url=f"https://honeylabs.net/lookup/{ival}" if itype == "ip" else source_url or "https://honeylabs.net/",
+                        tags=sorted(set(["honeylabs", *labels[:6]])),
+                        first_seen_at=_norm_ts(item.get("valid_from") or item.get("created")),
+                        ttl_days=7 if itype == "ip" else 14,
+                    )
+                )
+            continue
+
+        ip = str(item.get("ip") or "").strip()
+        url_val = str(item.get("url") or "").strip()
+        if ip:
+            raw_seen += 1
+            if allowlist is not None:
+                is_drop, _ = allowlist.should_drop_ioc("ip", ip)
+                if is_drop:
+                    dropped += 1
+                    continue
+            if len(iocs) >= max_items:
+                continue
+            events = int(item.get("events") or item.get("sightings") or 1)
+            asn = str(item.get("asn") or "").strip()
+            country = str(item.get("country") or "").strip()
+            mitre = [str(t).upper() for t in (item.get("attack_techniques") or item.get("mitre_techniques") or []) if t]
+            fam = canonicalize_malware_name(str(item.get("malware_family") or "").strip() or None)
+            tags = ["honeylabs", "active-exploiter", "honeypot"]
+            if item.get("tor_exit"):
+                tags.append("tor-exit")
+            if asn and asn != "0":
+                tags.append(f"asn:as{asn.lstrip('ASas')}")
+            if country:
+                tags.append(f"country:{country.lower()}")
+            for c in cve_re.findall(json.dumps(item.get("cves") or [])):
+                tags.append(c.lower())
+            iocs.append(
+                IOCCreate(
+                    ioc_type="ip",
+                    value=ip,
+                    confidence=90 if events >= 20 else 85,
+                    malware_family=fam or "Active Honeypot Exploiter",
+                    attack_vector="Remote Code Execution" if mitre else "C2 & Malware Tradecraft",
+                    mitre_techniques=mitre[:6] or ["T1190"],
+                    source_name=source_name,
+                    reference_url=f"https://honeylabs.net/lookup/{ip}",
+                    tags=sorted(set(tags)),
+                    first_seen_at=_norm_ts(item.get("first_seen") or item.get("last_seen")),
+                    ttl_days=7,
+                )
+            )
+        elif url_val and url_val.startswith(("http://", "https://")):
+            raw_seen += 1
+            if allowlist is not None:
+                is_drop, _ = allowlist.should_drop_ioc("url", url_val, vetted_url_feed=True)
+                if is_drop:
+                    dropped += 1
+                    continue
+            if len(iocs) >= max_items:
+                continue
+            mozi = bool(item.get("mozi_peer"))
+            fam = canonicalize_malware_name(str(item.get("malware_family") or ("Mozi" if mozi else "")).strip() or None)
+            tags = ["honeylabs", "malware-infra", "honeypot"]
+            if mozi:
+                tags.append("mozi-peer")
+            iocs.append(
+                IOCCreate(
+                    ioc_type="url",
+                    value=url_val,
+                    confidence=55 if mozi else 82,
+                    malware_family=fam or "Payload Delivery URL",
+                    attack_vector="C2 & Malware Tradecraft",
+                    mitre_techniques=["T1105"],
+                    source_name=source_name,
+                    reference_url=f"https://honeylabs.net/lookup/{item.get('host')}" if item.get("host") else (source_url or "https://honeylabs.net/"),
+                    tags=sorted(set(tags)),
+                    first_seen_at=_norm_ts(item.get("first_seen") or item.get("last_seen")),
+                    ttl_days=14,
+                )
+            )
+
+    if stats_out is not None:
+        stats_out["raw_seen"] = raw_seen
+        stats_out["dropped"] = dropped
+    return source_name, [], iocs
+
+
+def parse_feodo_json(
+    raw_bytes: bytes,
+    *,
+    source_name: str = "abuse.ch Feodo Tracker Botnet C2s",
+    max_items: int = 100,
+    allowlist: Any = None,
+    stats_out: dict[str, int] | None = None,
+) -> tuple[str, list[dict[str, str]], list[IOCCreate]]:
+    """Parse abuse.ch Feodo Tracker recommended JSON blocklist (handles empty [] gracefully as ok/quiet)."""
+    from .malware_families import canonicalize_malware_name
+
+    text = raw_bytes.decode("utf-8", errors="replace").strip()
+    if not text or text == "[]":
+        if stats_out is not None:
+            stats_out["raw_seen"] = 0
+            stats_out["dropped"] = 0
+        return source_name, [], []
+    payload = json.loads(text)
+    rows = payload if isinstance(payload, list) else payload.get("data", [])
+    iocs: list[IOCCreate] = []
+    raw_seen = 0
+    dropped = 0
+    for item in rows:
+        if not isinstance(item, dict):
+            continue
+        ip = str(item.get("ip_address") or item.get("ip") or "").strip()
+        if not ip:
+            continue
+        raw_seen += 1
+        if allowlist is not None:
+            is_drop, _ = allowlist.should_drop_ioc("ip", ip)
+            if is_drop:
+                dropped += 1
+                continue
+        if len(iocs) >= max_items:
+            continue
+        status = str(item.get("status") or "").strip().lower()
+        malware = canonicalize_malware_name(str(item.get("malware") or "Botnet C2").strip())
+        port = item.get("port")
+        tags = ["abuse-ch", "feodo-tracker", "botnet-c2"]
+        if malware:
+            tags.append(malware.lower().replace(" ", "-"))
+        if port:
+            tags.append(f"port-{port}")
+        if status:
+            tags.append(status)
+        iocs.append(
+            IOCCreate(
+                ioc_type="ip",
+                value=ip,
+                confidence=90 if status == "online" else 72,
+                malware_family=malware,
+                attack_vector="C2 & Malware Tradecraft",
+                mitre_techniques=["T1071"],
+                source_name=source_name,
+                reference_url=f"https://feodotracker.abuse.ch/browse/host/{ip}/",
+                tags=sorted(set(tags)),
+                first_seen_at=_norm_ts(item.get("first_seen") or item.get("last_online")),
+                ttl_days=7,
+            )
+        )
+    if stats_out is not None:
+        stats_out["raw_seen"] = raw_seen
+        stats_out["dropped"] = dropped
+    return source_name, [], iocs
+
+
+def parse_sslbl_csv(
+    raw_bytes: bytes,
+    *,
+    source_name: str = "abuse.ch SSLBL Botnet C2 IPs",
+    max_items: int = 100,
+    allowlist: Any = None,
+    stats_out: dict[str, int] | None = None,
+) -> tuple[str, list[dict[str, str]], list[IOCCreate]]:
+    """Parse abuse.ch SSLBL CSV feeds (sslipblacklist.csv, sslblacklist.csv SHA1 certs, or JA3 fingerprints)."""
+    text = raw_bytes.decode("utf-8", errors="replace")
+    lines = [ln for ln in text.splitlines() if ln.strip() and not ln.startswith("#")]
+    reader = csv.reader(io.StringIO("\n".join(lines)))
+    iocs: list[IOCCreate] = []
+    raw_seen = 0
+    dropped = 0
+    for row in reader:
+        if len(row) < 3:
+            continue
+        c0, c1, c2 = row[0].strip().strip('"'), row[1].strip().strip('"'), row[2].strip().strip('"')
+        if c0.lower() in ("firstseen", "listingdate", "ja3_md5"):
+            continue
+        raw_seen += 1
+        if IPV4_PORT_RE.match(c1):
+            ip = IPV4_PORT_RE.match(c1).group(1)  # type: ignore[union-attr]
+            if allowlist is not None:
+                is_drop, _ = allowlist.should_drop_ioc("ip", ip)
+                if is_drop:
+                    dropped += 1
+                    continue
+            if len(iocs) < max_items:
+                iocs.append(
+                    IOCCreate(
+                        ioc_type="ip",
+                        value=ip,
+                        confidence=85,
+                        malware_family="SSLBL Botnet C2",
+                        attack_vector="C2 & Malware Tradecraft",
+                        mitre_techniques=["T1573.002"],
+                        source_name=source_name,
+                        reference_url="https://sslbl.abuse.ch/blacklist/",
+                        tags=["abuse-ch", "sslbl", "botnet-c2", f"port-{c2}" if c2.isdigit() else "ssl"],
+                        first_seen_at=_norm_ts(c0),
+                        ttl_days=7,
+                    )
+                )
+        elif SHA1_RE.match(c1):
+            cert_sha1 = c1.lower()
+            if allowlist is not None:
+                is_drop, _ = allowlist.should_drop_ioc("sha1", cert_sha1)
+                if is_drop:
+                    dropped += 1
+                    continue
+            if len(iocs) < max_items:
+                iocs.append(
+                    IOCCreate(
+                        ioc_type="sha1",
+                        value=cert_sha1,
+                        confidence=86,
+                        malware_family=c2 or "Malicious SSL Certificate",
+                        attack_vector="C2 & Malware Tradecraft",
+                        mitre_techniques=["T1587.003"],
+                        source_name=source_name,
+                        reference_url="https://sslbl.abuse.ch/ssl-certificates/",
+                        tags=["abuse-ch", "sslbl", "ssl-cert"],
+                        first_seen_at=_norm_ts(c0),
+                        ttl_days=30,
+                    )
+                )
+        elif MD5_RE.match(c0):
+            ja3 = c0.lower()
+            reason = row[3].strip().strip('"') if len(row) > 3 else "Malware JA3"
+            if len(iocs) < max_items:
+                iocs.append(
+                    IOCCreate(
+                        ioc_type="ja3",
+                        value=ja3,
+                        confidence=78,
+                        malware_family=reason,
+                        attack_vector="C2 & Malware Tradecraft",
+                        mitre_techniques=["T1071.001"],
+                        source_name=source_name,
+                        reference_url="https://sslbl.abuse.ch/ja3-fingerprints/",
+                        tags=["abuse-ch", "sslbl", "ja3-fingerprint"],
+                        first_seen_at=_norm_ts(c1),
+                        ttl_days=30,
+                    )
+                )
+    if stats_out is not None:
+        stats_out["raw_seen"] = raw_seen
+        stats_out["dropped"] = dropped
+    return source_name, [], iocs
+
+
+def parse_dshield_blocklist(
+    raw_bytes: bytes,
+    *,
+    source_name: str = "SANS ISC DShield Recommended Blocklist",
+    source_url: str = "https://feeds.dshield.org/block.txt",
+    max_items: int = 50,
+    allowlist: Any = None,
+    stats_out: dict[str, int] | None = None,
+) -> tuple[str, list[dict[str, str]], list[IOCCreate]]:
+    """Parse SANS ISC DShield tab-delimited top-attacking /24 block.txt into CIDR IOCs."""
+    text = raw_bytes.decode("utf-8", errors="replace")
+    now = utc_now_iso()
+    iocs: list[IOCCreate] = []
+    raw_seen = 0
+    dropped = 0
+    for line in text.splitlines():
+        cleaned = line.split("#", 1)[0].strip()
+        if not cleaned or cleaned.lower().startswith("start"):
+            continue
+        parts = cleaned.split("\t")
+        if len(parts) < 3:
+            parts = cleaned.split()
+        if len(parts) < 3:
+            continue
+        start_ip, mask = parts[0].strip(), parts[2].strip()
+        if not IPV4_PORT_RE.match(start_ip) or not mask.isdigit():
+            continue
+        cidr = f"{start_ip}/{mask}"
+        raw_seen += 1
+        if allowlist is not None:
+            is_drop, _ = allowlist.should_drop_ioc("cidr", cidr)
+            if is_drop:
+                dropped += 1
+                continue
+        if len(iocs) < max_items:
+            name = parts[4].strip() if len(parts) > 4 else "Top Attacking Subnet"
+            country = parts[5].strip().lower() if len(parts) > 5 else ""
+            tags = ["dshield", "sans-isc", "top-attackers"]
+            if country:
+                tags.append(f"country:{country}")
+            iocs.append(
+                IOCCreate(
+                    ioc_type="cidr",
+                    value=cidr,
+                    confidence=80,
+                    malware_family=name[:80],
+                    attack_vector="C2 & Malware Tradecraft",
+                    mitre_techniques=["T1595"],
+                    source_name=source_name,
+                    reference_url=source_url,
+                    tags=tags,
+                    first_seen_at=now,
+                    ttl_days=7,
+                )
+            )
+    if stats_out is not None:
+        stats_out["raw_seen"] = raw_seen
+        stats_out["dropped"] = dropped
+    return source_name, [], iocs
+
+
+def parse_spamhaus_drop_json(
+    raw_bytes: bytes,
+    *,
+    source_name: str = "Spamhaus DROP Hijacked Netblocks",
+    source_url: str = "https://www.spamhaus.org/blocklists/do-not-route-or-peer/",
+    max_items: int = 80,
+    allowlist: Any = None,
+    stats_out: dict[str, int] | None = None,
+) -> tuple[str, list[dict[str, str]], list[IOCCreate]]:
+    """Parse Spamhaus DROP v4 NDJSON into high-confidence 14-day CIDR IOCs (with Spamhaus attribution)."""
+    text = raw_bytes.decode("utf-8", errors="replace")
+    now = utc_now_iso()
+    iocs: list[IOCCreate] = []
+    raw_seen = 0
+    dropped = 0
+    for line in text.splitlines():
+        ln = line.strip()
+        if not ln:
+            continue
+        try:
+            obj = json.loads(ln)
+        except Exception:
+            continue
+        if not isinstance(obj, dict) or obj.get("type") == "metadata":
+            continue
+        cidr = str(obj.get("cidr") or "").strip()
+        if not cidr:
+            continue
+        raw_seen += 1
+        if allowlist is not None:
+            is_drop, _ = allowlist.should_drop_ioc("cidr", cidr)
+            if is_drop:
+                dropped += 1
+                continue
+        if len(iocs) < max_items:
+            sblid = str(obj.get("sblid") or "DROP").strip()
+            tags = ["spamhaus-drop", "hijacked-netblock", sblid.lower()]
+            iocs.append(
+                IOCCreate(
+                    ioc_type="cidr",
+                    value=cidr,
+                    confidence=92,
+                    malware_family=f"Spamhaus {sblid}",
+                    attack_vector="C2 & Malware Tradecraft",
+                    mitre_techniques=["T1583.003"],
+                    source_name=source_name,
+                    reference_url=source_url,
+                    tags=tags,
+                    first_seen_at=now,
+                    ttl_days=14,
+                )
+            )
+    if stats_out is not None:
+        stats_out["raw_seen"] = raw_seen
+        stats_out["dropped"] = dropped
     return source_name, [], iocs
 
 

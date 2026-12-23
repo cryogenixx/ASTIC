@@ -379,6 +379,9 @@
             <button id="btn-drawer-misp" class="btn btn-secondary btn-sm" type="button">
               Export MISP JSON
             </button>
+            <button id="btn-drawer-stix" class="btn btn-secondary btn-sm" type="button">
+              Export STIX 2.1
+            </button>
             <button id="btn-close-drawer" class="icon-btn" type="button" aria-label="Close details">&times;</button>
           </div>
         </div>
@@ -455,14 +458,41 @@
                       <option value="ransomware_live_json">Ransomware.live JSON</option>
                       <option value="loldrivers_json">LOLDrivers BYOVD JSON</option>
                       <option value="lolrmm_json">LOLRMM RMM Tools JSON</option>
+                      <option value="ipsum_text">IPsum Consensus Blocklist (≥3 Lists)</option>
+                      <option value="honeylabs_json">HoneyLabs Active Exploiters / Infra JSON</option>
+                      <option value="feodo_json">abuse.ch Feodo Tracker Botnet C2 JSON</option>
+                      <option value="sslbl_csv">abuse.ch SSLBL CSV (IP / SHA1 / JA3)</option>
+                      <option value="dshield_blocklist">SANS ISC DShield Recommended Blocklist</option>
+                      <option value="spamhaus_drop_json">Spamhaus DROP Hijacked Netblocks (NDJSON)</option>
                       <option value="text_url_list">Open URL Threat List (Text)</option>
                       <option value="text_ip_list">Open IP Threat List (Text)</option>
+                      <option value="text_domain_list">Open Domain Threat List (Text)</option>
+                      <option value="taxii2">TAXII 2.1 Collection Feed</option>
+                      <option value="stix2_json">STIX 2.1 Bundle JSON Feed</option>
                       <option value="threatfox_json">abuse.ch ThreatFox API v1 (Auth-Key)</option>
                       <option value="urlhaus_json">abuse.ch URLhaus API v1 (Auth-Key)</option>
                       <option value="malwarebazaar_json">abuse.ch MalwareBazaar API v1 (Auth-Key)</option>
                       <option value="malwarebazaar_csv">abuse.ch MalwareBazaar CSV (Legacy)</option>
                     </select>
                   </div>
+                </div>
+
+                <div id="src-taxii-auth-fields" class="taxii-auth-fields hidden">
+                  <div class="field-group">
+                    <label for="src-taxii-collection">TAXII 2.1 Collection ID (optional)</label>
+                    <input id="src-taxii-collection" type="text" placeholder="Leave blank to auto-discover first readable collection" />
+                  </div>
+                  <div class="form-row-2">
+                    <div class="field-group">
+                      <label for="src-auth-header">Auth Header Name</label>
+                      <input id="src-auth-header" type="text" placeholder="Authorization or X-API-Key" />
+                    </div>
+                    <div class="field-group">
+                      <label for="src-auth-secret">Auth Secret / Token (encrypted)</label>
+                      <input id="src-auth-secret" type="password" autocomplete="new-password" placeholder="Leave blank to keep or use keyless" />
+                    </div>
+                  </div>
+                  <div id="src-auth-status" class="helper-text"></div>
                 </div>
 
                 <div class="form-row-2">
@@ -498,6 +528,7 @@
                   <input id="sources-filter-input" type="search" placeholder="Filter sources by name, category, or URL..." />
                   <button id="btn-reset-defaults" class="btn btn-ghost" type="button">Restore Defaults</button>
                 </div>
+                <div id="sources-quality-summary" class="sources-quality-summary"></div>
                 <div id="sources-table-wrap" class="sources-table-wrap"></div>
               </div>
             </div>
@@ -550,6 +581,7 @@
                 <button id="btn-copy-briefing" class="btn btn-secondary btn-sm" type="button">Copy</button>
                 <button id="btn-download-briefing" class="btn btn-primary btn-sm" type="button">Download</button>
                 <button id="btn-download-misp" class="btn btn-secondary btn-sm" type="button" title="Download MISP 2.4+ JSON bundle for this cadence">MISP JSON</button>
+                <button id="btn-download-stix" class="btn btn-secondary btn-sm" type="button" title="Download STIX 2.1 JSON bundle for this cadence">STIX 2.1</button>
               </div>
             </div>
 
@@ -908,6 +940,9 @@
                 <button class="seg-tab" data-adv-tab="tradecraft" type="button">
                   Tradecraft Trends (RMM / BYOVD / LOLBins)
                 </button>
+                <button class="seg-tab" data-adv-tab="malware" type="button">
+                  Malware Families <span id="adv-malware-count" class="tab-sub">0</span>
+                </button>
               </div>
             </div>
 
@@ -978,6 +1013,29 @@
               <div id="tradecraft-summary-grid" class="digest-analytics-panel" style="margin-bottom:12px"></div>
               <div id="tradecraft-clusters-list" class="alert-events-list"></div>
             </div>
+
+            <!-- Tab 4: Malware Families (Malpedia Encyclopedia) -->
+            <div id="adv-pane-malware" class="hidden">
+              <div class="sources-list-header" style="margin-bottom:10px">
+                <input id="malware-search" type="search" placeholder="Search family, alias (LummaC2, Cobalt Strike), actor, or description..." />
+                <select id="malware-platform" style="width:150px">
+                  <option value="">All Platforms</option>
+                  <option value="win">Windows (win)</option>
+                  <option value="elf">Linux (elf)</option>
+                  <option value="osx">macOS (osx)</option>
+                  <option value="apk">Android (apk)</option>
+                  <option value="js">JavaScript (js)</option>
+                  <option value="py">Python (py)</option>
+                  <option value="ps1">PowerShell (ps1)</option>
+                  <option value="multi">Multi-platform</option>
+                </select>
+                <label class="toggle-row" for="malware-active-only" style="margin:0;white-space:nowrap;padding:5px 10px">
+                  <span>Active Hits Only</span>
+                  <input id="malware-active-only" type="checkbox" />
+                </label>
+              </div>
+              <div id="malware-list" class="alert-events-list"></div>
+            </div>
           </div>
         </div>
       </div>
@@ -988,7 +1046,7 @@
           <div class="modal-header">
             <div>
               <h2 id="iocs-modal-title">Expiring IOCs &amp; Pyramid of Pain</h2>
-              <p class="muted-text">Context-rich hashes, IPs, domains, and URLs (abuse.ch ThreatFox, URLhaus, MalwareBazaar &amp; LOLDrivers) with short TTLs. TTPs &amp; behavior stay weighted above ephemeral IOCs.</p>
+              <p class="muted-text">Context-rich hashes, IPs, CIDRs, JA3 fingerprints, domains, and URLs (HoneyLabs, IPsum, DigitalSide, Feodo/SSLBL, DShield, Spamhaus, Blog defanged-IOC extractor &amp; abuse.ch) with short TTLs and strict Tranco Top-100K benign filtering.</p>
             </div>
             <button id="btn-close-iocs" class="icon-btn" type="button" aria-label="Close IOCs modal">&times;</button>
           </div>
@@ -1004,10 +1062,12 @@
                     <label for="ioc-type">IOC Type</label>
                     <select id="ioc-type">
                       <option value="ip">IP Address (7d TTL)</option>
+                      <option value="cidr">CIDR Netblock (30d TTL)</option>
                       <option value="url">Malicious URL (14d TTL)</option>
                       <option value="domain">Domain (30d TTL)</option>
                       <option value="sha256">SHA256 Hash (30d TTL)</option>
                       <option value="md5">MD5 Hash (30d TTL)</option>
+                      <option value="ja3">JA3 TLS Fingerprint (30d TTL)</option>
                     </select>
                   </div>
                   <div class="field-group">
@@ -1037,21 +1097,28 @@
               </form>
 
               <div class="sources-list-pane">
-                <div class="sources-list-header" style="margin-bottom:10px">
+                <div class="sources-list-header" style="margin-bottom:10px;flex-wrap:wrap">
                   <input id="ioc-search" type="search" placeholder="Filter by value, malware, actor, or source..." />
-                  <select id="ioc-type-filter" style="width:140px">
+                  <select id="ioc-type-filter" style="width:130px">
                     <option value="">All Types</option>
                     <option value="ip">IP</option>
+                    <option value="cidr">CIDR</option>
                     <option value="domain">Domain</option>
                     <option value="url">URL</option>
                     <option value="sha256">SHA256</option>
                     <option value="md5">MD5</option>
+                    <option value="ja3">JA3</option>
                   </select>
                   <label class="toggle-row" for="ioc-show-expired" style="margin:0;white-space:nowrap;padding:5px 10px">
                     <span>Show Expired</span>
                     <input id="ioc-show-expired" type="checkbox" />
                   </label>
-                  <button id="btn-enrich-iocs" class="btn btn-secondary btn-sm" type="button" title="Run Shodan InternetDB, GreyNoise Community, and AlienVault OTX context enrichment on active IOCs">
+                  <button id="btn-export-iocs-stix" class="btn btn-secondary btn-sm" type="button" title="Download active IOCs as a STIX 2.1 Bundle">
+                    Export STIX 2.1
+                  </button>
+                  <label class="btn btn-secondary btn-sm" for="ioc-stix-import-file" style="cursor:pointer" title="Import a STIX 2.1 JSON bundle through the strict benign allowlist">Import STIX</label>
+                  <input id="ioc-stix-import-file" type="file" accept="application/json,.json" class="hidden" />
+                  <button id="btn-enrich-iocs" class="btn btn-secondary btn-sm" type="button" title="Run priority-budgeted AbuseIPDB, CrowdSec CTI, Shodan InternetDB, GreyNoise Community, and AlienVault OTX enrichment">
                     Enrich IOCs
                   </button>
                 </div>
@@ -1069,7 +1136,7 @@
             <div>
               <h2 id="integrations-modal-title">Integrations &amp; Free-Tier API Keys</h2>
               <p class="muted-text">
-                Bring your own free-tier API keys to unlock VulnCheck KEV, NIST NVD CPEs, GreyNoise noise filtering, AlienVault OTX pulses, and abuse.ch feeds. Every provider includes step-by-step setup instructions.
+                Bring your own free-tier API keys to unlock AbuseIPDB, CrowdSec CTI, optional Malpedia YARA links, VulnCheck KEV, NIST NVD CPEs, GreyNoise noise filtering, AlienVault OTX pulses, and abuse.ch feeds. Every provider includes step-by-step setup instructions.
               </p>
             </div>
             <button id="btn-close-integrations" class="icon-btn" type="button" aria-label="Close integrations modal">&times;</button>

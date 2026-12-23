@@ -12,6 +12,7 @@ from .demo_data import seed_demo_data
 from .hunt_cql import generate_cql_hunt_for_cluster
 from .misp_export import export_clusters_to_misp
 from .models import BriefingRequest
+from .stix_taxii import export_clusters_to_stix2, export_iocs_to_stix2
 
 STATIC_SRC_DIR = Path(__file__).resolve().parent / "static"
 
@@ -45,6 +46,7 @@ def export_static_site(
     alert_rules = db.list_alert_rules()
     alert_events = db.list_alert_events(limit=100)
     all_iocs = db.list_iocs(include_expired=True, limit=300)
+    active_iocs = [i for i in all_iocs if not i.is_expired and i.status == "active"]
     org_profile = db.get_org_watch_profile()
     ransomware_victims = db.list_ransomware_victims(limit=120)
     exposures = db.list_exposure_mentions(limit=100)
@@ -60,6 +62,7 @@ def export_static_site(
     iocs_by_cluster = {c.id: db.list_active_iocs_for_cluster(c) for c in clusters[:60]}
     misp_by_cluster: dict[str, Any] = {}
     hunts_by_cluster: dict[str, Any] = {}
+    stix_by_cluster: dict[str, Any] = {}
     for c in clusters[:60]:
         misp_by_cluster[str(c.id)] = export_clusters_to_misp(
             [c],
@@ -68,12 +71,45 @@ def export_static_site(
             iocs_by_cluster=iocs_by_cluster,
         )
         hunts_by_cluster[str(c.id)] = generate_cql_hunt_for_cluster(db, c, allow_llm=False).model_dump()
+    for c in clusters[:40]:
+        stix_by_cluster[str(c.id)] = export_clusters_to_stix2(
+            [c],
+            iocs_by_cluster=iocs_by_cluster,
+            tlp="tlp:clear",
+        )
     misp_bundle = export_clusters_to_misp(
         clusters[:50],
         tlp="tlp:clear",
         single_event=False,
         iocs_by_cluster=iocs_by_cluster,
     )
+    stix_bundle = export_clusters_to_stix2(
+        clusters[:40],
+        iocs_by_cluster=iocs_by_cluster,
+        tlp="tlp:clear",
+    )
+    stix_iocs_bundle = export_iocs_to_stix2(active_iocs[:250], tlp="tlp:clear")
+
+    # Build Malpedia malware family list enriched with cluster & IOC counts
+    cluster_fam_counts: dict[str, int] = {}
+    for c in clusters:
+        for fam in getattr(c, "malware_families", []) or []:
+            key = fam.strip().lower()
+            if key:
+                cluster_fam_counts[key] = cluster_fam_counts.get(key, 0) + 1
+    ioc_fam_counts: dict[str, int] = {}
+    for i in active_iocs:
+        if i.malware_family:
+            key = i.malware_family.strip().lower()
+            ioc_fam_counts[key] = ioc_fam_counts.get(key, 0) + 1
+    malware_list: list[dict[str, Any]] = []
+    for f in db.list_malware_families(limit=400):
+        keys = {f.name.lower(), f.common_name.lower(), *(a.lower() for a in f.aliases)}
+        c_cnt = sum(cluster_fam_counts.get(k, 0) for k in keys)
+        i_cnt = sum(ioc_fam_counts.get(k, 0) for k in keys)
+        malware_list.append({**f.model_dump(), "cluster_count": c_cnt, "ioc_count": i_cnt})
+    malware_list.sort(key=lambda m: (-(m["cluster_count"] + m["ioc_count"]), m["common_name"].lower()))
+    malware_list = malware_list[:300]
 
     generated_at = utc_now_iso()
     meta = {
@@ -135,7 +171,29 @@ def export_static_site(
         encoding="utf-8",
     )
     (api_dir / "misp.json").write_text(
-        json.dumps({"by_cluster": misp_by_cluster, "bundle": misp_bundle}, indent=2),
+        json.dumps({"by_cluster": misp_by_cluster, "bundle": misp_bundle}, separators=(",", ":")),
+        encoding="utf-8",
+    )
+    (api_dir / "stix.json").write_text(
+        json.dumps(
+            {
+                "by_cluster": stix_by_cluster,
+                "bundle": stix_bundle,
+                "iocs_bundle": stix_iocs_bundle,
+            },
+            separators=(",", ":"),
+        ),
+        encoding="utf-8",
+    )
+    (api_dir / "cluster-iocs.json").write_text(
+        json.dumps(
+            {str(cid): [i.model_dump() for i in iocs] for cid, iocs in iocs_by_cluster.items() if iocs},
+            separators=(",", ":"),
+        ),
+        encoding="utf-8",
+    )
+    (api_dir / "malware.json").write_text(
+        json.dumps(malware_list, separators=(",", ":")),
         encoding="utf-8",
     )
     (api_dir / "iocs.json").write_text(
@@ -163,7 +221,7 @@ def export_static_site(
         encoding="utf-8",
     )
 
-    # 4. Write direct downloadable Markdown / HTML / MISP files
+    # 4. Write direct downloadable Markdown / HTML / MISP / STIX files
     digests_dir = out_dir / "digests"
     digests_dir.mkdir(parents=True, exist_ok=True)
     for cadence, payload in digests.items():
@@ -171,6 +229,7 @@ def export_static_site(
         if payload.get("html_content"):
             (digests_dir / f"{cadence}.html").write_text(payload["html_content"], encoding="utf-8")
     (digests_dir / "misp-bundle.json").write_text(json.dumps(misp_bundle, indent=2), encoding="utf-8")
+    (digests_dir / "stix-bundle.json").write_text(json.dumps(stix_bundle, indent=2), encoding="utf-8")
 
     # 5. Disable Jekyll on GitHub Pages
     (out_dir / ".nojekyll").write_text("", encoding="utf-8")

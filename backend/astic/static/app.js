@@ -253,7 +253,7 @@ async function ensureStaticData() {
   if (staticCache) return staticCache;
   const bust = `?v=${encodeURIComponent(window.ASTIC_SITE_META?.generated_at || "1")}`;
   const optJson = (u, fallback) => fetch(u).then((r) => (r.ok ? r.json() : fallback)).catch(() => fallback);
-  const [meta, stats, clusters, defaultSources, digests, alerts, misp, defaultIocs, adversary, hunts, kev, integrations] = await Promise.all([
+  const [meta, stats, clusters, defaultSources, digests, alerts, misp, defaultIocs, adversary, hunts, kev, integrations, malware, stix, clusterIocs] = await Promise.all([
     fetch(`./api-data/meta.json${bust}`).then((r) => r.json()),
     fetch(`./api-data/stats.json${bust}`).then((r) => r.json()),
     fetch(`./api-data/clusters.json${bust}`).then((r) => r.json()),
@@ -266,6 +266,9 @@ async function ensureStaticData() {
     optJson(`./api-data/hunts.json${bust}`, {}),
     optJson(`./api-data/kev.json${bust}`, { total_kev: 0, cves: [], bulletins: [] }),
     optJson(`./api-data/integrations.json${bust}`, []),
+    optJson(`./api-data/malware.json${bust}`, []),
+    optJson(`./api-data/stix.json${bust}`, { by_cluster: {}, bundle: {}, iocs_bundle: {} }),
+    optJson(`./api-data/cluster-iocs.json${bust}`, {}),
   ]);
 
   let sources = defaultSources;
@@ -308,6 +311,9 @@ async function ensureStaticData() {
     rules,
     events,
     misp,
+    stix,
+    malware,
+    clusterIocs,
     iocs,
     profile,
     ransomware: adversary.ransomware || [],
@@ -637,6 +643,56 @@ async function staticApiFetch(path, options = {}) {
     return { added: 0 };
   }
 
+  if (p === "/api/sources/quality" && method === "GET") {
+    const gradeCounts = { A: 0, B: 0, C: 0, D: 0, F: 0 };
+    let unhealthy = 0;
+    let stale = 0;
+    const items = (data.sources || []).map((s) => {
+      const q = s.quality || { grade: "B", score: 80, freshness_status: "fresh" };
+      gradeCounts[q.grade] = (gradeCounts[q.grade] || 0) + 1;
+      if (q.grade === "F" || (q.consecutive_failures || 0) >= 3 || q.freshness_status === "failing") unhealthy += 1;
+      if (q.freshness_status === "stale") stale += 1;
+      return { id: s.id, name: s.name, category: s.category, feed_type: s.feed_type, enabled: s.enabled, quality: q };
+    });
+    return {
+      total_sources: items.length,
+      grade_counts: gradeCounts,
+      unhealthy_count: unhealthy,
+      stale_count: stale,
+      sources: items,
+    };
+  }
+
+  const clusterIocsMatch = p.match(/^\/api\/clusters\/(\d+)\/iocs$/);
+  if (clusterIocsMatch && method === "GET") {
+    const cid = clusterIocsMatch[1];
+    if (data.clusterIocs && Array.isArray(data.clusterIocs[cid])) return data.clusterIocs[cid];
+    const nowIso = new Date().toISOString();
+    return (data.iocs || []).filter((i) => String(i.cluster_id) === cid && i.status === "active" && i.expires_at > nowIso);
+  }
+
+  if (p === "/api/malware-families" && method === "GET") {
+    const q = (qs.get("search") || "").trim().toLowerCase();
+    const plat = (qs.get("platform") || "").trim().toLowerCase();
+    const activeOnly = qs.get("active_only") === "true";
+    const lim = parseInt(qs.get("limit") || "200", 10) || 200;
+    return (data.malware || [])
+      .filter((m) => {
+        if (plat && (m.platform || "").toLowerCase() !== plat) return false;
+        if (activeOnly && (m.cluster_count || 0) + (m.ioc_count || 0) === 0) return false;
+        if (!q) return true;
+        return [m.name, m.common_name, ...(m.aliases || []), ...(m.actors || []), m.description || ""]
+          .join(" ")
+          .toLowerCase()
+          .includes(q);
+      })
+      .slice(0, lim);
+  }
+
+  if (p === "/api/iocs/import-stix" && method === "POST") {
+    throw new Error("STIX 2.1 import requires a live ASTIC server (offline GitHub Pages snapshot is read-only).");
+  }
+
   const huntMatch = p.match(/^\/api\/clusters\/(\d+)\/hunt-cql$/);
   if (huntMatch) {
     const cid = huntMatch[1];
@@ -691,7 +747,7 @@ async function staticApiFetch(path, options = {}) {
   }
 
   if (p === "/api/iocs" && method === "POST") {
-    const ttlMap = { ip: 7, url: 14, domain: 30, sha256: 30, md5: 30, sha1: 30 };
+    const ttlMap = { ip: 7, cidr: 30, url: 14, domain: 30, sha256: 30, md5: 30, sha1: 30, ja3: 30 };
     const ttl = Number(body.ttl_days || ttlMap[body.ioc_type] || 14);
     const now = new Date();
     const exp = new Date(now.getTime() + ttl * 86400000).toISOString().replace(/\.\d+Z$/, "Z");
@@ -701,8 +757,8 @@ async function staticApiFetch(path, options = {}) {
       ioc_type: body.ioc_type,
       value: body.value,
       confidence: Number(body.confidence ?? 80),
-      pyramid_level: body.ioc_type === "ip" ? 2 : body.ioc_type === "domain" || body.ioc_type === "url" ? 3 : 1,
-      pyramid_label: body.ioc_type === "ip" ? "IP Addresses (Easy)" : "Indicator",
+      pyramid_level: body.ioc_type === "ip" || body.ioc_type === "cidr" ? 2 : body.ioc_type === "domain" || body.ioc_type === "url" ? 3 : body.ioc_type === "ja3" ? 4 : 1,
+      pyramid_label: body.ioc_type === "ip" || body.ioc_type === "cidr" ? "IP Addresses (Easy)" : body.ioc_type === "ja3" ? "Network Artifacts (Annoying)" : "Indicator",
       malware_family: body.malware_family || null,
       threat_actor: body.threat_actor || null,
       attack_vector: "C2 & Malware Tradecraft",
@@ -1082,6 +1138,12 @@ function renderClusters() {
 
       const mitreById = Object.fromEntries((c.mitre_details || []).map((m) => [m.id, m]));
       const actorByName = Object.fromEntries((c.actor_profiles || []).map((p) => [p.name, p]));
+      const malwareByName = Object.fromEntries(
+        (c.malware_profiles || []).flatMap((m) => [
+          [m.name.toLowerCase(), m],
+          [m.common_name.toLowerCase(), m],
+        ])
+      );
       const pills = [
         ...(c.cves || []).slice(0, 4).map((id) => `<span class="pill pill-cve">${escapeHtml(id)}</span>`),
         ...(c.mitre_techniques || []).slice(0, 3).map((t) => {
@@ -1093,6 +1155,11 @@ function renderClusters() {
           const ap = actorByName[a];
           const tip = ap && ap.country ? `${a} · ${ap.country}${ap.motivation ? ` · ${ap.motivation}` : ""} (ETDA Threat Group Card)` : `${a} (ETDA Threat Group Card)`;
           return `<span class="pill pill-actor" title="${escapeHtml(tip)}">${escapeHtml(a)}</span>`;
+        }),
+        ...(c.malware_families || []).slice(0, 2).map((mf) => {
+          const mp = malwareByName[String(mf).toLowerCase()];
+          const tip = mp ? `${mp.common_name} (${mp.platform || "multi"}) — Malpedia Encyclopedia` : `${mf} (Malpedia)`;
+          return `<span class="pill pill-malware" title="${escapeHtml(tip)}">${escapeHtml(mp ? mp.common_name : mf)}</span>`;
         }),
         ...(c.vendors || []).slice(0, 3).map((v) => `<span class="pill">${escapeHtml(v)}</span>`),
       ].join("");
@@ -1357,6 +1424,43 @@ async function openClusterDrawer(clusterId) {
       </section>`
     : "";
 
+  const malwareProfiles = cluster.malware_profiles && cluster.malware_profiles.length ? cluster.malware_profiles : [];
+  const malwareSection = malwareProfiles.length
+    ? `
+      <section>
+        <h3 class="drawer-section-title">Malware Families — Malpedia Encyclopedia (${malwareProfiles.length})</h3>
+        <div class="etda-actor-list">
+          ${malwareProfiles
+            .map((m) => {
+              const aliasesHtml = (m.aliases || []).length
+                ? `<div class="mono-meta">Aliases: ${escapeHtml(m.aliases.slice(0, 6).join(", "))}</div>`
+                : "";
+              const actorsHtml = (m.actors || []).length
+                ? `<div class="entity-row">${m.actors.slice(0, 5).map((a) => `<span class="pill pill-actor">${escapeHtml(a)}</span>`).join("")}</div>`
+                : "";
+              return `
+                <div class="etda-actor-card">
+                  <div class="etda-actor-head">
+                    <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+                      <span class="pill pill-malware">${escapeHtml(m.common_name)}</span>
+                      <span class="pill">${escapeHtml((m.platform || "multi").toUpperCase())}</span>
+                      <span class="mono-meta">${escapeHtml(m.source || "Malpedia")}</span>
+                    </div>
+                    <div style="display:flex;gap:6px;flex-wrap:wrap">
+                      ${m.yara_url ? `<a class="btn btn-secondary btn-sm" href="${escapeHtml(m.yara_url)}" target="_blank" rel="noopener noreferrer">YARA ↗</a>` : ""}
+                      ${m.malpedia_url ? `<a class="btn btn-secondary btn-sm" href="${escapeHtml(m.malpedia_url)}" target="_blank" rel="noopener noreferrer">Malpedia ↗</a>` : ""}
+                    </div>
+                  </div>
+                  ${aliasesHtml}
+                  ${m.description ? `<p class="etda-actor-desc">${escapeHtml(m.description)}</p>` : ""}
+                  ${actorsHtml}
+                </div>`;
+            })
+            .join("")}
+        </div>
+      </section>`
+    : "";
+
   const drawerRelHtml =
     cluster.relevance && cluster.relevance.score > 0
       ? `<div class="drawer-relevance-box">
@@ -1391,6 +1495,7 @@ async function openClusterDrawer(clusterId) {
       ${(cluster.attack_vectors || []).map((v) => `<span class="pill">${escapeHtml(v)}</span>`).join("")}
       ${(cluster.mitre_techniques || []).map((t) => `<span class="pill pill-mitre">${escapeHtml(t)}</span>`).join("")}
       ${(cluster.threat_actors || []).map((a) => `<span class="pill pill-actor">${escapeHtml(a)}</span>`).join("")}
+      ${(cluster.malware_families || []).map((mf) => `<span class="pill pill-malware">${escapeHtml(mf)}</span>`).join("")}
       ${(cluster.vendors || []).map((v) => `<span class="pill">${escapeHtml(v)}</span>`).join("")}
     </div>
 
@@ -1399,6 +1504,8 @@ async function openClusterDrawer(clusterId) {
     ${cveSection}
     ${mitreSection}
     ${actorSection}
+    ${malwareSection}
+    <div id="drawer-iocs-slot"></div>
 
     <section>
       <h3 class="drawer-section-title">Corroborated Source Coverage (${cluster.article_count})</h3>
@@ -1408,6 +1515,55 @@ async function openClusterDrawer(clusterId) {
 
   $("drawer-backdrop").classList.remove("hidden");
   $("cluster-drawer").classList.remove("hidden");
+  loadClusterIocs(clusterId);
+}
+
+async function loadClusterIocs(clusterId) {
+  const slot = $("drawer-iocs-slot");
+  if (!slot) return;
+  try {
+    const iocs = await apiFetch(`/api/clusters/${clusterId}/iocs`);
+    if (state.selectedClusterId !== clusterId || !iocs || !iocs.length) {
+      slot.innerHTML = "";
+      return;
+    }
+    slot.innerHTML = `
+      <section>
+        <h3 class="drawer-section-title">Linked Active IOCs (${iocs.length})</h3>
+        <div class="drawer-ioc-list">
+          ${iocs
+            .slice(0, 20)
+            .map(
+              (i) => `
+              <div class="drawer-ioc-row">
+                <div style="min-width:0;flex:1">
+                  <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+                    <span class="pill pill-cve">${escapeHtml(i.ioc_type.toUpperCase())}</span>
+                    <span class="ioc-value-cell" title="${escapeHtml(i.value)}">${escapeHtml(i.value)}</span>
+                    ${(i.corroboration_count || 1) > 1 ? `<span class="pill pill-corrob" title="${escapeHtml((i.corroborating_sources || []).join(', '))}">${i.corroboration_count}x</span>` : ""}
+                  </div>
+                  <div class="mono-meta" style="margin-top:3px">
+                    ${i.confidence}% conf · ${formatExpiryCountdown(i.expires_at, i.is_expired)} · ${escapeHtml(i.source_name)}${i.malware_family ? ` · ${escapeHtml(i.malware_family)}` : ""}
+                  </div>
+                </div>
+                <div style="display:flex;gap:6px;align-items:center">
+                  ${i.reference_url ? `<a class="btn btn-ghost btn-sm" href="${escapeHtml(i.reference_url)}" target="_blank" rel="noopener noreferrer">Ref ↗</a>` : ""}
+                  <button class="btn btn-secondary btn-sm" data-drawer-ioc-copy="${escapeHtml(i.value)}" type="button">Copy</button>
+                </div>
+              </div>`
+            )
+            .join("")}
+        </div>
+      </section>`;
+    slot.querySelectorAll("button[data-drawer-ioc-copy]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        await navigator.clipboard.writeText(btn.dataset.drawerIocCopy);
+        showBanner("Copied linked IOC to clipboard.");
+      });
+    });
+  } catch {
+    slot.innerHTML = "";
+  }
 }
 
 async function loadClusterCqlHunt(clusterId) {
@@ -1493,6 +1649,33 @@ function downloadMispUrl(url, fallbackName) {
       const parsed = new URL(url, window.location.href);
       const cid = parsed.searchParams.get("cluster_id");
       const payload = cid && data.misp?.by_cluster?.[cid] ? data.misp.by_cluster[cid] : data.misp?.bundle || {};
+      const blob = new Blob([JSON.stringify(payload, null, 2)], { type: "application/json;charset=utf-8" });
+      const blobUrl = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = blobUrl;
+      a.download = fallbackName;
+      a.click();
+      URL.revokeObjectURL(blobUrl);
+    });
+    return;
+  }
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = fallbackName;
+  a.click();
+}
+
+function downloadStixUrl(url, fallbackName) {
+  if (window.ASTIC_STATIC_MODE) {
+    ensureStaticData().then((data) => {
+      const parsed = new URL(url, window.location.href);
+      const cid = parsed.searchParams.get("cluster_id");
+      const iocsOnly = parsed.searchParams.get("iocs_only") === "true";
+      const payload = iocsOnly
+        ? data.stix?.iocs_bundle || { type: "bundle", objects: [] }
+        : cid && data.stix?.by_cluster?.[cid]
+          ? data.stix.by_cluster[cid]
+          : data.stix?.bundle || { type: "bundle", objects: [] };
       const blob = new Blob([JSON.stringify(payload, null, 2)], { type: "application/json;charset=utf-8" });
       const blobUrl = URL.createObjectURL(blob);
       const a = document.createElement("a");
@@ -1751,6 +1934,14 @@ function closeSourcesModal() {
   resetSourceForm();
 }
 
+function toggleTaxiiAuthFields() {
+  const ft = $("src-feed-type")?.value || "";
+  const wrap = $("src-taxii-auth-fields");
+  if (!wrap) return;
+  const show = ft === "taxii2" || ft === "stix2_json";
+  wrap.classList.toggle("hidden", !show);
+}
+
 function resetSourceForm() {
   state.editingSourceId = null;
   $("source-form-title").textContent = "Add New Source";
@@ -1765,6 +1956,11 @@ function resetSourceForm() {
   $("src-interval").value = "60";
   $("src-tags").value = "";
   $("src-enabled").checked = true;
+  if ($("src-taxii-collection")) $("src-taxii-collection").value = "";
+  if ($("src-auth-header")) $("src-auth-header").value = "";
+  if ($("src-auth-secret")) $("src-auth-secret").value = "";
+  if ($("src-auth-status")) $("src-auth-status").textContent = "";
+  toggleTaxiiAuthFields();
   $("feed-test-result").textContent = "";
   $("feed-test-result").className = "helper-text";
 }
@@ -1783,10 +1979,43 @@ function populateSourceForm(src) {
   $("src-interval").value = String(src.poll_interval_minutes);
   $("src-tags").value = (src.tags || []).join(", ");
   $("src-enabled").checked = Boolean(src.enabled);
+  if ($("src-taxii-collection")) $("src-taxii-collection").value = src.taxii_collection_id || "";
+  if ($("src-auth-header")) $("src-auth-header").value = src.auth_header_name || "";
+  // Never prefill stored secrets
+  if ($("src-auth-secret")) $("src-auth-secret").value = "";
+  if ($("src-auth-status")) {
+    $("src-auth-status").textContent = src.has_auth
+      ? "Encrypted credential stored (leave blank to keep)"
+      : "";
+    $("src-auth-status").className = src.has_auth ? "helper-text ok" : "helper-text";
+  }
+  toggleTaxiiAuthFields();
 }
 
 function renderSourcesTable() {
   const wrap = $("sources-table-wrap");
+  const summaryEl = $("sources-quality-summary");
+  if (summaryEl) {
+    const gc = { A: 0, B: 0, C: 0, D: 0, F: 0 };
+    let unhealthy = 0;
+    let stale = 0;
+    for (const s of state.sources || []) {
+      const q = s.quality;
+      if (!q) continue;
+      gc[q.grade] = (gc[q.grade] || 0) + 1;
+      if (q.grade === "F" || (q.consecutive_failures || 0) >= 3 || q.freshness_status === "failing") unhealthy += 1;
+      if (q.freshness_status === "stale") stale += 1;
+    }
+    summaryEl.innerHTML = `
+      <span class="mono-meta" style="font-weight:600">Feed Quality (tiq-test):</span>
+      ${["A", "B", "C", "D", "F"]
+        .map((g) => `<span class="grade-pill grade-${g}" title="${gc[g]} source(s) graded ${g}">${g}: ${gc[g]}</span>`)
+        .join("")}
+      ${unhealthy ? `<span class="pill pill-abuse-high">${unhealthy} failing</span>` : ""}
+      ${stale ? `<span class="pill pill-abuse-med">${stale} stale</span>` : ""}
+    `;
+  }
+
   const filterText = ($("sources-filter-input")?.value || "").trim().toLowerCase();
   const filtered = state.sources.filter((s) => {
     if (!filterText) return true;
@@ -1809,6 +2038,7 @@ function renderSourcesTable() {
         <tr>
           <th>Source</th>
           <th>Category</th>
+          <th>Quality</th>
           <th>Weight</th>
           <th>Items</th>
           <th style="text-align:right">Actions</th>
@@ -1823,16 +2053,35 @@ function renderSourcesTable() {
             const urlHtml = safeUrl
               ? `<a class="source-url-cell source-url-link" href="${escapeHtml(safeUrl)}" target="_blank" rel="noopener noreferrer" title="Open feed: ${escapeHtml(safeUrl)}">${escapeHtml(safeUrl)}</a>`
               : `<div class="source-url-cell" title="${escapeHtml(s.url)}">${escapeHtml(s.url)}</div>`;
+            const q = s.quality;
+            const qTip = q
+              ? [
+                  `Score: ${q.score}/100 (Grade ${q.grade})`,
+                  `Reliability: ${q.reliability_pct}%`,
+                  `Corroboration: ${Math.round((q.corroboration_rate || 0) * 100)}%`,
+                  `Noise dropped: ${Math.round((q.noise_ratio || 0) * 100)}%`,
+                  ...(q.notes || []),
+                ].join(" | ")
+              : "No telemetry yet";
+            const qHtml = q
+              ? `<div title="${escapeHtml(qTip)}" style="display:flex;align-items:center;gap:5px;flex-wrap:wrap">
+                   <span class="grade-pill grade-${escapeHtml(q.grade)}">${escapeHtml(q.grade)}</span>
+                   <span class="mono-meta" style="font-size:10.5px">${escapeHtml(q.freshness_status || "—")}</span>
+                 </div>`
+              : `<span class="mono-meta">—</span>`;
+            const authBadge = s.has_auth ? `<span class="pill" style="font-size:10px;padding:1px 5px" title="Encrypted auth credential stored">AUTH</span>` : "";
             return `
               <tr style="${s.enabled ? "" : "opacity:0.52"}">
                 <td>
-                  <div title="${escapeHtml(statusTitle)}">
+                  <div title="${escapeHtml(statusTitle)}" style="display:flex;align-items:center;gap:5px;flex-wrap:wrap">
                     <span class="status-dot ${dotClass}"></span>
                     <strong>${escapeHtml(s.name)}</strong>
+                    ${authBadge}
                   </div>
                   ${urlHtml}
                 </td>
                 <td>${escapeHtml(CATEGORY_LABELS[s.category] || s.category)}</td>
+                <td>${qHtml}</td>
                 <td class="mono-meta">${Number(s.trust_weight).toFixed(2)}</td>
                 <td class="mono-meta">${s.article_count}</td>
                 <td>
@@ -1876,11 +2125,12 @@ function renderSourcesTable() {
 
 async function handleSourceSubmit(e) {
   e.preventDefault();
+  const feedType = $("src-feed-type").value;
   const payload = {
     name: $("src-name").value.trim(),
     url: $("src-url").value.trim(),
     category: $("src-category").value,
-    feed_type: $("src-feed-type").value,
+    feed_type: feedType,
     trust_weight: parseFloat($("src-weight").value) || 1.0,
     poll_interval_minutes: parseInt($("src-interval").value, 10) || 60,
     tags: $("src-tags")
@@ -1889,6 +2139,17 @@ async function handleSourceSubmit(e) {
       .filter(Boolean),
     enabled: $("src-enabled").checked,
   };
+  if (feedType === "taxii2" || feedType === "stix2_json") {
+    const colId = ($("src-taxii-collection")?.value || "").trim();
+    const hdrName = ($("src-auth-header")?.value || "").trim();
+    const secretVal = $("src-auth-secret")?.value || "";
+    payload.taxii_collection_id = colId || null;
+    payload.auth_header_name = hdrName || null;
+    // Only send auth_secret when explicitly entered so editing keeps stored secret
+    if (secretVal.trim()) {
+      payload.auth_secret = secretVal.trim();
+    }
+  }
 
   try {
     if (state.editingSourceId) {
@@ -1920,12 +2181,21 @@ async function handleTestFeed() {
     out.className = "helper-text err";
     return;
   }
+  const reqBody = { url, feed_type };
+  if (feed_type === "taxii2" || feed_type === "stix2_json") {
+    const colId = ($("src-taxii-collection")?.value || "").trim();
+    const hdrName = ($("src-auth-header")?.value || "").trim();
+    const secretVal = ($("src-auth-secret")?.value || "").trim();
+    if (colId) reqBody.taxii_collection_id = colId;
+    if (hdrName) reqBody.auth_header_name = hdrName;
+    if (secretVal) reqBody.auth_secret = secretVal;
+  }
   out.textContent = "Testing feed...";
   out.className = "helper-text";
   try {
     const res = await apiFetch("/api/sources/test", {
       method: "POST",
-      body: JSON.stringify({ url, feed_type }),
+      body: JSON.stringify(reqBody),
     });
     if (res.ok) {
       out.textContent = `OK: "${res.title || "Feed"}" (${res.entry_count} entries parsed)`;
@@ -2024,6 +2294,35 @@ function renderDigestAnalytics(analytics) {
     .map((a) => `<span class="pill pill-actor">${escapeHtml(a.name)} (${a.current_count})</span>`)
     .join("");
 
+  const unhealthy = analytics.unhealthy_sources || [];
+  const stale = analytics.stale_sources || [];
+  const healthWatchHtml =
+    unhealthy.length || stale.length
+      ? `
+        <div class="digest-health-strip ${unhealthy.length ? "has-failing" : ""}">
+          <strong>Feed Health &amp; Staleness Watch:</strong>
+          <span class="mono-meta">
+            ${unhealthy.length ? `${unhealthy.length} failing` : ""}${unhealthy.length && stale.length ? " · " : ""}${stale.length ? `${stale.length} stale` : ""}
+          </span>
+          <div class="digest-health-items">
+            ${unhealthy
+              .slice(0, 6)
+              .map(
+                (s) =>
+                  `<span class="grade-pill grade-${escapeHtml(s.grade || "F")}" title="${escapeHtml(s.error || `${s.consecutive_failures || 0} consecutive failures`)}">${escapeHtml(s.grade || "F")} · ${escapeHtml(s.name)}</span>`
+              )
+              .join("")}
+            ${stale
+              .slice(0, 6)
+              .map(
+                (s) =>
+                  `<span class="pill pill-abuse-med" title="${escapeHtml(s.last_new_item_at ? `No new items since ${s.last_new_item_at.slice(0, 10)}` : "No recent items")}">${escapeHtml(s.name)} (${escapeHtml(s.freshness || s.freshness_status || "stale")})</span>`
+              )
+              .join("")}
+          </div>
+        </div>`
+      : "";
+
   panel.innerHTML = `
     <div class="digest-kpi-col">
       <div class="digest-kpi-grid">
@@ -2060,6 +2359,7 @@ function renderDigestAnalytics(analytics) {
           : ""
       }
     </div>
+    ${healthWatchHtml}
   `;
 }
 
@@ -2352,6 +2652,19 @@ function wireEvents() {
     showBanner(`Downloading MISP 2.4+ JSON bundle (${state.digestCadence}).`);
   });
 
+  $("btn-download-stix")?.addEventListener("click", () => {
+    const cadence = state.digestCadence || "trend_3d";
+    const minScore = parseFloat($("brief-min-score").value) || 0;
+    const kevOnly = $("brief-kev-only").checked ? "true" : "false";
+    downloadStixUrl(
+      `/api/export/stix?cadence=${encodeURIComponent(cadence)}&min_score=${minScore}&kev_only=${kevOnly}&download=true`,
+      `astic-stix2-${cadence}.json`
+    );
+    showBanner(`Downloading STIX 2.1 JSON bundle (${cadence}).`);
+  });
+
+  $("src-feed-type")?.addEventListener("change", toggleTaxiiAuthFields);
+
   $("btn-drawer-cql").addEventListener("click", () => {
     if (!state.selectedClusterId) return;
     loadClusterCqlHunt(state.selectedClusterId);
@@ -2366,6 +2679,15 @@ function wireEvents() {
     showBanner(`Exported cluster #${state.selectedClusterId} as MISP Event JSON.`);
   });
 
+  $("btn-drawer-stix")?.addEventListener("click", () => {
+    if (!state.selectedClusterId) return;
+    downloadStixUrl(
+      `/api/export/stix?cluster_id=${state.selectedClusterId}&download=true`,
+      `astic-stix2-cluster-${state.selectedClusterId}.json`
+    );
+    showBanner(`Exported cluster #${state.selectedClusterId} as STIX 2.1 Bundle.`);
+  });
+
   // ---- Adversary Activity Modal ----
   $("btn-adversary").addEventListener("click", openAdversaryModal);
   $("btn-close-adversary").addEventListener("click", () => $("adversary-modal").classList.add("hidden"));
@@ -2377,6 +2699,9 @@ function wireEvents() {
   $("ransom-profile-only").addEventListener("change", loadRansomwareVictims);
   $("exposure-form").addEventListener("submit", handleCreateExposure);
   $("btn-check-hudsonrock").addEventListener("click", handleHudsonRockCheck);
+  $("malware-search")?.addEventListener("input", loadMalwareFamilies);
+  $("malware-platform")?.addEventListener("change", loadMalwareFamilies);
+  $("malware-active-only")?.addEventListener("change", loadMalwareFamilies);
 
   // ---- Expiring IOCs Modal ----
   $("btn-iocs").addEventListener("click", openIocsModal);
@@ -2385,6 +2710,11 @@ function wireEvents() {
   $("ioc-search").addEventListener("input", loadIocs);
   $("ioc-type-filter").addEventListener("change", loadIocs);
   $("ioc-show-expired").addEventListener("change", loadIocs);
+  $("btn-export-iocs-stix")?.addEventListener("click", () => {
+    downloadStixUrl("/api/export/stix?iocs_only=true&download=true", "astic-stix2-iocs.json");
+    showBanner("Downloading active IOCs as STIX 2.1 Bundle.");
+  });
+  $("ioc-stix-import-file")?.addEventListener("change", handleImportStix);
   $("btn-enrich-iocs")?.addEventListener("click", handleEnrichIocs);
 
   // ---- CISA KEV Catalog Modal ----
@@ -3019,7 +3349,9 @@ function switchAdversaryTab(tab) {
   $("adv-pane-ransomware").classList.toggle("hidden", tab !== "ransomware");
   $("adv-pane-exposures").classList.toggle("hidden", tab !== "exposures");
   $("adv-pane-tradecraft").classList.toggle("hidden", tab !== "tradecraft");
+  $("adv-pane-malware")?.classList.toggle("hidden", tab !== "malware");
   if (tab === "tradecraft") renderTradecraftTrends();
+  if (tab === "malware") loadMalwareFamilies();
 }
 
 async function loadAdversaryCenter() {
@@ -3027,8 +3359,61 @@ async function loadAdversaryCenter() {
   $("prof-domains").value = (prof.org_domains || []).join(", ");
   $("prof-sectors").value = (prof.sectors || []).join(", ");
   $("prof-peers").value = (prof.peer_keywords || []).join(", ");
-  await Promise.all([loadRansomwareVictims(), loadExposures()]);
+  await Promise.all([loadRansomwareVictims(), loadExposures(), loadMalwareFamilies()]);
   renderTradecraftTrends();
+}
+
+async function loadMalwareFamilies() {
+  const wrap = $("malware-list");
+  if (!wrap) return;
+  const params = new URLSearchParams();
+  const q = ($("malware-search")?.value || "").trim();
+  const plat = $("malware-platform")?.value || "";
+  if (q) params.set("search", q);
+  if (plat) params.set("platform", plat);
+  if ($("malware-active-only")?.checked) params.set("active_only", "true");
+  params.set("limit", "200");
+  try {
+    const families = await apiFetch(`/api/malware-families?${params.toString()}`);
+    if ($("adv-malware-count")) $("adv-malware-count").textContent = String(families.length);
+    if (!families.length) {
+      wrap.innerHTML = `<div class="muted-text" style="padding:18px;text-align:center">No Malpedia malware families match your current filter.</div>`;
+      return;
+    }
+    wrap.innerHTML = families
+      .map((m) => {
+        const hits = [];
+        if (m.cluster_count) hits.push(`<span class="kev-pill">${m.cluster_count} Cluster${m.cluster_count === 1 ? "" : "s"}</span>`);
+        if (m.ioc_count) hits.push(`<span class="pill pill-corrob">${m.ioc_count} IOC${m.ioc_count === 1 ? "" : "s"}</span>`);
+        const aliasesHtml = (m.aliases || []).length
+          ? `<div class="mono-meta" style="margin-top:3px">Aliases: ${escapeHtml(m.aliases.slice(0, 6).join(", "))}</div>`
+          : "";
+        const actorsHtml = (m.actors || []).length
+          ? `<div class="entity-row" style="margin-top:5px">${m.actors.slice(0, 5).map((a) => `<span class="pill pill-actor">${escapeHtml(a)}</span>`).join("")}</div>`
+          : "";
+        return `
+          <div class="alert-event-card">
+            <div class="alert-event-body">
+              <div class="cluster-kicker">
+                <span class="pill pill-malware">${escapeHtml(m.common_name)}</span>
+                <span class="pill">${escapeHtml((m.platform || "multi").toUpperCase())}</span>
+                ${hits.join("")}
+                <span class="mono-meta">${escapeHtml(m.source || "Malpedia")}</span>
+              </div>
+              ${m.description ? `<div class="muted-text" style="font-size:12.5px;margin-top:4px">${escapeHtml(m.description.slice(0, 320))}${m.description.length > 320 ? "…" : ""}</div>` : ""}
+              ${aliasesHtml}
+              ${actorsHtml}
+            </div>
+            <div class="alert-event-actions">
+              ${m.yara_url ? `<a class="btn btn-secondary btn-sm" href="${escapeHtml(m.yara_url)}" target="_blank" rel="noopener noreferrer">YARA ↗</a>` : ""}
+              ${m.malpedia_url ? `<a class="btn btn-secondary btn-sm" href="${escapeHtml(m.malpedia_url)}" target="_blank" rel="noopener noreferrer">Malpedia ↗</a>` : ""}
+            </div>
+          </div>`;
+      })
+      .join("");
+  } catch (err) {
+    wrap.innerHTML = `<div class="muted-text" style="padding:18px;text-align:center">Failed to load malware families: ${escapeHtml(err.message)}</div>`;
+  }
 }
 
 async function handleSaveOrgProfile(e) {
@@ -3291,6 +3676,31 @@ async function loadIocs() {
             if (enr.otx && enr.otx.pulse_count > 0) {
               chips.push(`<span class="pill pill-mitre" title="AlienVault OTX pulse sightings">OTX: ${enr.otx.pulse_count} pulses</span>`);
             }
+            if (enr.abuseipdb && enr.abuseipdb.abuse_confidence_score !== undefined && enr.abuseipdb.abuse_confidence_score !== null) {
+              const abScore = Number(enr.abuseipdb.abuse_confidence_score);
+              const abClass = abScore >= 75 ? "pill-abuse-high" : abScore >= 25 ? "pill-abuse-med" : "";
+              const abTip = `AbuseIPDB: ${abScore}% confidence · ${enr.abuseipdb.total_reports || 0} reports${enr.abuseipdb.isp ? ` · ${enr.abuseipdb.isp}` : ""}${enr.abuseipdb.country_code ? ` (${enr.abuseipdb.country_code})` : ""}`;
+              chips.push(`<span class="pill ${abClass}" title="${escapeHtml(abTip)}">AbuseIPDB: ${abScore}%</span>`);
+            }
+            if (
+              enr.crowdsec &&
+              (enr.crowdsec.reputation !== "unknown" ||
+                (enr.crowdsec.behaviors || []).length > 0 ||
+                enr.crowdsec.background_noise_score != null)
+            ) {
+              const beh = (enr.crowdsec.behaviors || []).slice(0, 2).join(", ");
+              const bg = enr.crowdsec.background_noise_score;
+              const csLabel = beh ? `CrowdSec: ${beh}` : `CrowdSec: Score ${bg ?? "?"}/5`;
+              const csTip = `CrowdSec CTI · Reputation: ${enr.crowdsec.reputation || "unknown"} · BG Noise: ${bg ?? "?"}/5 · Classifications: ${(enr.crowdsec.classifications || []).join(", ") || "none"}`;
+              chips.push(`<span class="pill pill-crowdsec" title="${escapeHtml(csTip)}">${escapeHtml(csLabel)}</span>`);
+            }
+            if ((i.corroboration_count || 1) > 1) {
+              const corrTip = `Corroborated by: ${(i.corroborating_sources || []).join(", ")}`;
+              chips.push(`<span class="pill pill-corrob" title="${escapeHtml(corrTip)}">${i.corroboration_count}x Corroborated</span>`);
+            }
+            if (i.malware_family) {
+              chips.push(`<span class="pill pill-malware" title="Malware family (Malpedia)">${escapeHtml(i.malware_family)}</span>`);
+            }
             return `
           <tr style="${i.is_expired || i.status !== "active" ? "opacity:0.55" : ""}">
             <td>
@@ -3361,9 +3771,34 @@ async function handleCreateIoc(e) {
   showBanner("Added contextual expiring IOC.");
 }
 
+async function handleImportStix(e) {
+  const file = e.target.files?.[0];
+  if (!file) return;
+  try {
+    if (window.ASTIC_STATIC_MODE) {
+      showBanner("STIX 2.1 import requires a live ASTIC server (offline GitHub Pages snapshot is read-only).", true);
+      return;
+    }
+    const raw = await file.text();
+    const parsed = JSON.parse(raw);
+    const res = await apiFetch("/api/iocs/import-stix", {
+      method: "POST",
+      body: JSON.stringify({ bundle: parsed, source_name: `STIX Import (${file.name.slice(0, 80)})` }),
+    });
+    await Promise.all([loadIocs(), loadStats()]);
+    showBanner(
+      `Imported ${res.iocs_imported} IOC(s) from STIX 2.1 bundle (${res.iocs_dropped_allowlist} benign/allowlisted dropped).`
+    );
+  } catch (err) {
+    showBanner(`STIX 2.1 import failed: ${err.message}`, true);
+  } finally {
+    e.target.value = "";
+  }
+}
+
 async function handleEnrichIocs() {
   if (window.ASTIC_STATIC_MODE) {
-    showBanner("Live Shodan/GreyNoise/OTX IOC lookups run on self-hosted ASTIC or GitHub Actions refreshes.");
+    showBanner("Live AbuseIPDB/CrowdSec/Shodan/GreyNoise/OTX IOC lookups run on self-hosted ASTIC or GitHub Actions refreshes.");
     return;
   }
   const btn = $("btn-enrich-iocs");

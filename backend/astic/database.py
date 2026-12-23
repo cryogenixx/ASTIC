@@ -28,6 +28,7 @@ from .models import (
     IOCOut,
     IOC_DEFAULT_TTL_DAYS,
     IOC_PYRAMID_LEVEL,
+    MalwareFamilyProfileOut,
     MitreTechniqueOut,
     OrgWatchProfileOut,
     OrgWatchProfileUpdate,
@@ -360,6 +361,20 @@ CREATE TABLE IF NOT EXISTS threat_actors (
     updated_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS malware_families (
+    name TEXT PRIMARY KEY,
+    common_name TEXT NOT NULL,
+    aliases_json TEXT NOT NULL DEFAULT '[]',
+    platform TEXT NOT NULL DEFAULT 'multi',
+    actors_json TEXT NOT NULL DEFAULT '[]',
+    description TEXT NOT NULL DEFAULT '',
+    references_json TEXT NOT NULL DEFAULT '[]',
+    malpedia_url TEXT NOT NULL DEFAULT '',
+    yara_url TEXT,
+    source TEXT NOT NULL DEFAULT 'Malpedia (MISP Galaxy)',
+    updated_at TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS client_profiles (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     name TEXT NOT NULL UNIQUE,
@@ -389,9 +404,10 @@ CREATE INDEX IF NOT EXISTS idx_iocs_active ON iocs(status, expires_at DESC, conf
 CREATE INDEX IF NOT EXISTS idx_iocs_cluster ON iocs(cluster_id);
 CREATE INDEX IF NOT EXISTS idx_ransomware_discovered ON ransomware_victims(discovered_at DESC);
 CREATE INDEX IF NOT EXISTS idx_exposures_observed ON exposure_mentions(status, observed_at DESC);
+CREATE INDEX IF NOT EXISTS idx_malware_common ON malware_families(common_name);
 """
 
-CURATED_FEED_PACK_VERSION = "2026-12-22-tier1-psirt-v2"
+CURATED_FEED_PACK_VERSION = "2026-12-22-awesome-ti-v3"
 
 
 class Database:
@@ -442,6 +458,32 @@ class Database:
             ioc_cols = {r["name"] for r in conn.execute("PRAGMA table_info(iocs)").fetchall()}
             if "enrichment_json" not in ioc_cols:
                 conn.execute("ALTER TABLE iocs ADD COLUMN enrichment_json TEXT NOT NULL DEFAULT '{}'")
+            if "corroborating_sources_json" not in ioc_cols:
+                conn.execute("ALTER TABLE iocs ADD COLUMN corroborating_sources_json TEXT NOT NULL DEFAULT '[]'")
+
+            src_cols = {r["name"] for r in conn.execute("PRAGMA table_info(sources)").fetchall()}
+            src_migrations = [
+                ("auth_header_name", "TEXT"),
+                ("auth_secret_enc", "TEXT"),
+                ("taxii_collection_id", "TEXT"),
+                ("fetch_successes", "INTEGER NOT NULL DEFAULT 0"),
+                ("fetch_failures", "INTEGER NOT NULL DEFAULT 0"),
+                ("consecutive_failures", "INTEGER NOT NULL DEFAULT 0"),
+                ("last_new_item_at", "TEXT"),
+                ("raw_items_seen", "INTEGER NOT NULL DEFAULT 0"),
+                ("strict_gate_dropped", "INTEGER NOT NULL DEFAULT 0"),
+            ]
+            for col_name, col_def in src_migrations:
+                if col_name not in src_cols:
+                    conn.execute(f"ALTER TABLE sources ADD COLUMN {col_name} {col_def}")
+
+            art_cols = {r["name"] for r in conn.execute("PRAGMA table_info(articles)").fetchall()}
+            if "malware_families_json" not in art_cols:
+                conn.execute("ALTER TABLE articles ADD COLUMN malware_families_json TEXT NOT NULL DEFAULT '[]'")
+
+            clu_cols = {r["name"] for r in conn.execute("PRAGMA table_info(clusters)").fetchall()}
+            if "malware_families_json" not in clu_cols:
+                conn.execute("ALTER TABLE clusters ADD COLUMN malware_families_json TEXT NOT NULL DEFAULT '[]'")
 
             count = conn.execute("SELECT COUNT(*) FROM sources").fetchone()[0]
             seeded = conn.execute(
@@ -536,6 +578,34 @@ class Database:
                             prof.get("description", ""),
                             prof.get("etda_url", ""),
                             prof.get("source", "ETDA Threat Group Cards"),
+                            now,
+                        ),
+                    )
+
+            mal_count = conn.execute("SELECT COUNT(*) FROM malware_families").fetchone()[0]
+            if mal_count == 0:
+                from .malware_families import CURATED_MALPEDIA_FAMILIES, malpedia_detail_url
+
+                now = utc_now_iso()
+                for mf in CURATED_MALPEDIA_FAMILIES:
+                    conn.execute(
+                        """
+                        INSERT OR IGNORE INTO malware_families
+                        (name, common_name, aliases_json, platform, actors_json, description,
+                         references_json, malpedia_url, yara_url, source, updated_at)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            mf["name"],
+                            mf["common_name"],
+                            json.dumps(mf.get("aliases", [])),
+                            mf.get("platform", "multi"),
+                            json.dumps(mf.get("actors", [])),
+                            mf.get("description", ""),
+                            json.dumps(mf.get("references", [])),
+                            mf.get("malpedia_url") or malpedia_detail_url(mf["name"]),
+                            mf.get("yara_url"),
+                            mf.get("source", "Malpedia (MISP Galaxy)"),
                             now,
                         ),
                     )
@@ -640,8 +710,24 @@ class Database:
             last_status=row["last_status"],
             last_error=row["last_error"],
             article_count=int(row["article_count"]) if "article_count" in row.keys() else 0,
+            taxii_collection_id=row["taxii_collection_id"] if "taxii_collection_id" in row.keys() else None,
+            auth_header_name=row["auth_header_name"] if "auth_header_name" in row.keys() else None,
+            has_auth=bool(row["auth_secret_enc"]) if "auth_secret_enc" in row.keys() else False,
             created_at=row["created_at"],
         )
+
+    def _attach_source_quality(self, sources: list[SourceOut]) -> list[SourceOut]:
+        if not sources:
+            return sources
+        try:
+            from .feed_quality import compute_all_source_qualities
+
+            qmap = compute_all_source_qualities(self)
+            for s in sources:
+                s.quality = qmap.get(s.id)
+        except Exception:
+            pass
+        return sources
 
     def list_sources(
         self,
@@ -667,7 +753,8 @@ class Database:
         """
         with self.connect() as conn:
             rows = conn.execute(sql, params).fetchall()
-            return [self._row_to_source(r) for r in rows]
+            sources = [self._row_to_source(r) for r in rows]
+        return self._attach_source_quality(sources)
 
     def get_source(self, source_id: int) -> SourceOut | None:
         with self.connect() as conn:
@@ -681,7 +768,11 @@ class Database:
                 """,
                 (source_id,),
             ).fetchone()
-            return self._row_to_source(row) if row else None
+            if not row:
+                return None
+            src = self._row_to_source(row)
+        self._attach_source_quality([src])
+        return src
 
     def get_source_by_url(self, url: str) -> SourceOut | None:
         with self.connect() as conn:
@@ -697,14 +788,40 @@ class Database:
             ).fetchone()
             return self._row_to_source(row) if row else None
 
+    def get_source_auth(self, source_id: int) -> tuple[str | None, str | None]:
+        """Internal helper returning (auth_header_name, decrypted_auth_secret). Never expose via API."""
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT auth_header_name, auth_secret_enc FROM sources WHERE id = ?",
+                (source_id,),
+            ).fetchone()
+            if not row:
+                return None, None
+            hname = row["auth_header_name"]
+            enc = row["auth_secret_enc"]
+        if not enc:
+            return hname, None
+        try:
+            from .auth import decrypt_secret
+
+            return hname, decrypt_secret(self, enc)
+        except Exception:
+            return hname, None
+
     def create_source(self, payload: SourceCreate) -> SourceOut:
         now = utc_now_iso()
+        auth_secret_enc: str | None = None
+        if payload.auth_secret and payload.auth_secret.strip():
+            from .auth import encrypt_secret
+
+            auth_secret_enc = encrypt_secret(self, payload.auth_secret.strip())
         with self.connect() as conn:
             cur = conn.execute(
                 """
                 INSERT INTO sources
-                (name, url, category, feed_type, enabled, trust_weight, poll_interval_minutes, tags_json, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                (name, url, category, feed_type, enabled, trust_weight, poll_interval_minutes,
+                 tags_json, taxii_collection_id, auth_header_name, auth_secret_enc, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     payload.name.strip(),
@@ -715,6 +832,9 @@ class Database:
                     payload.trust_weight,
                     payload.poll_interval_minutes,
                     json.dumps(payload.tags),
+                    (payload.taxii_collection_id or "").strip() or None,
+                    (payload.auth_header_name or "").strip() or None,
+                    auth_secret_enc,
                     now,
                 ),
             )
@@ -740,23 +860,39 @@ class Database:
             "trust_weight": "trust_weight",
             "poll_interval_minutes": "poll_interval_minutes",
             "tags": "tags_json",
+            "taxii_collection_id": "taxii_collection_id",
+            "auth_header_name": "auth_header_name",
         }
         set_clauses: list[str] = []
         params: list[Any] = []
         for field, val in updates.items():
+            if field == "auth_secret":
+                if val is not None:
+                    cleaned = str(val).strip()
+                    if cleaned:
+                        from .auth import encrypt_secret
+
+                        set_clauses.append("auth_secret_enc = ?")
+                        params.append(encrypt_secret(self, cleaned))
+                    else:
+                        set_clauses.append("auth_secret_enc = NULL")
+                continue
             col = col_map[field]
             if field == "enabled":
                 val = 1 if val else 0
             elif field == "tags":
                 val = json.dumps(val or [])
+            elif field in ("taxii_collection_id", "auth_header_name"):
+                val = (str(val).strip() or None) if val is not None else None
             elif isinstance(val, str):
                 val = val.strip()
             set_clauses.append(f"{col} = ?")
             params.append(val)
 
-        params.append(source_id)
-        with self.connect() as conn:
-            conn.execute(f"UPDATE sources SET {', '.join(set_clauses)} WHERE id = ?", params)
+        if set_clauses:
+            params.append(source_id)
+            with self.connect() as conn:
+                conn.execute(f"UPDATE sources SET {', '.join(set_clauses)} WHERE id = ?", params)
         return self.get_source(source_id)
 
     def delete_source(self, source_id: int) -> bool:
@@ -770,15 +906,40 @@ class Database:
         *,
         status: str,
         error: str | None = None,
+        new_items: int = 0,
+        raw_seen: int = 0,
+        dropped: int = 0,
     ) -> None:
+        now = utc_now_iso()
+        is_ok = status == "ok"
         with self.connect() as conn:
             conn.execute(
                 """
                 UPDATE sources
-                SET last_fetched_at = ?, last_status = ?, last_error = ?
+                SET last_fetched_at = ?,
+                    last_status = ?,
+                    last_error = ?,
+                    fetch_successes = fetch_successes + ?,
+                    fetch_failures = fetch_failures + ?,
+                    consecutive_failures = CASE WHEN ? THEN 0 ELSE consecutive_failures + 1 END,
+                    last_new_item_at = CASE WHEN ? > 0 THEN ? ELSE last_new_item_at END,
+                    raw_items_seen = raw_items_seen + ?,
+                    strict_gate_dropped = strict_gate_dropped + ?
                 WHERE id = ?
                 """,
-                (utc_now_iso(), status, error, source_id),
+                (
+                    now,
+                    status,
+                    error,
+                    1 if is_ok else 0,
+                    0 if is_ok else 1,
+                    1 if is_ok else 0,
+                    max(0, int(new_items)),
+                    now,
+                    max(0, int(raw_seen)),
+                    max(0, int(dropped)),
+                    source_id,
+                ),
             )
 
     def reset_default_sources(self) -> int:
@@ -857,7 +1018,7 @@ class Database:
                     UPDATE articles
                     SET title = ?, url = ?, summary = ?, published_at = ?,
                         cves_json = ?, mitre_techniques_json = ?, attack_vectors_json = ?,
-                        threat_actors_json = ?, vendors_json = ?, exploit_signals_json = ?
+                        threat_actors_json = ?, malware_families_json = ?, vendors_json = ?, exploit_signals_json = ?
                     WHERE id = ?
                     """,
                     (
@@ -869,6 +1030,7 @@ class Database:
                         json.dumps(article["mitre_techniques"]),
                         json.dumps(article["attack_vectors"]),
                         json.dumps(article["threat_actors"]),
+                        json.dumps(article.get("malware_families", [])),
                         json.dumps(article["vendors"]),
                         json.dumps(article["exploit_signals"]),
                         existing["id"],
@@ -881,8 +1043,8 @@ class Database:
                 INSERT INTO articles
                 (source_id, external_id, title, url, summary, published_at, fetched_at,
                  cves_json, mitre_techniques_json, attack_vectors_json,
-                 threat_actors_json, vendors_json, exploit_signals_json)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 threat_actors_json, malware_families_json, vendors_json, exploit_signals_json)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     article["source_id"],
@@ -896,6 +1058,7 @@ class Database:
                     json.dumps(article["mitre_techniques"]),
                     json.dumps(article["attack_vectors"]),
                     json.dumps(article["threat_actors"]),
+                    json.dumps(article.get("malware_families", [])),
                     json.dumps(article["vendors"]),
                     json.dumps(article["exploit_signals"]),
                 ),
@@ -963,6 +1126,9 @@ class Database:
             mitre_techniques=json.loads(row["mitre_techniques_json"] or "[]"),
             attack_vectors=json.loads(row["attack_vectors_json"] or "[]"),
             threat_actors=json.loads(row["threat_actors_json"] or "[]"),
+            malware_families=json.loads(row["malware_families_json"] or "[]")
+            if "malware_families_json" in row.keys()
+            else [],
             vendors=json.loads(row["vendors_json"] or "[]"),
             exploit_signals=json.loads(row["exploit_signals_json"] or "[]"),
             cluster_id=row["cluster_id"],
@@ -1223,10 +1389,10 @@ class Database:
                     INSERT INTO clusters
                     (cluster_key, title, summary, primary_attack_vector, attack_vectors_json,
                      categories_json, cves_json, mitre_techniques_json, threat_actors_json,
-                     vendors_json, max_cvss, max_epss, has_kev, exploit_maturity,
+                     malware_families_json, vendors_json, max_cvss, max_epss, has_kev, exploit_maturity,
                      priority_score, severity_tier, article_count, source_count,
                      clustering_method, first_seen, last_seen)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         rec["cluster_key"],
@@ -1238,6 +1404,7 @@ class Database:
                         json.dumps(rec["cves"]),
                         json.dumps(rec["mitre_techniques"]),
                         json.dumps(rec["threat_actors"]),
+                        json.dumps(rec.get("malware_families", [])),
                         json.dumps(rec["vendors"]),
                         rec["max_cvss"],
                         rec["max_epss"],
@@ -1314,15 +1481,22 @@ class Database:
                         if art.cluster_id is not None:
                             articles_by_cluster[art.cluster_id].append(art)
 
+        from .malware_families import malpedia_detail_url
         from .mitre_attack import MITRE_ID_RE, build_mitre_details
         from .threat_actors import etda_card_url
 
         all_actor_names: set[str] = set()
+        all_malware_names: set[str] = set()
         for r in rows:
             for ac in json.loads(r["threat_actors_json"] or "[]"):
                 if ac:
                     all_actor_names.add(str(ac))
+            if "malware_families_json" in r.keys():
+                for mf in json.loads(r["malware_families_json"] or "[]"):
+                    if mf:
+                        all_malware_names.add(str(mf))
         actor_map = self.get_threat_actors_map(list(all_actor_names)) if all_actor_names else {}
+        malware_map = self.get_malware_families_map(list(all_malware_names)) if all_malware_names else {}
 
         result: list[ClusterOut] = []
         for r in rows:
@@ -1330,6 +1504,11 @@ class Database:
             cve_details = [cves_map[c] for c in cve_list if c in cves_map]
             mitre_list = json.loads(r["mitre_techniques_json"] or "[]")
             actor_list = json.loads(r["threat_actors_json"] or "[]")
+            malware_list = (
+                json.loads(r["malware_families_json"] or "[]")
+                if "malware_families_json" in r.keys()
+                else []
+            )
             cluster_articles = articles_by_cluster.get(r["id"], [])
 
             explicit_mitre: set[str] = set()
@@ -1348,6 +1527,18 @@ class Database:
                     )
                 actor_profiles.append(prof)
                 actor_mitre_set.update(t.upper() for t in prof.mitre_techniques)
+
+            malware_profiles: list[MalwareFamilyProfileOut] = []
+            for mf_name in malware_list:
+                mp = malware_map.get(mf_name.lower())
+                if mp is None:
+                    mp = MalwareFamilyProfileOut(
+                        name=mf_name.lower().replace(" ", "_"),
+                        common_name=mf_name,
+                        malpedia_url=malpedia_detail_url(mf_name),
+                        source="Malpedia (MISP Galaxy)",
+                    )
+                malware_profiles.append(mp)
 
             mitre_details = [
                 MitreTechniqueOut(**d)
@@ -1373,6 +1564,8 @@ class Database:
                     mitre_details=mitre_details,
                     threat_actors=actor_list,
                     actor_profiles=actor_profiles,
+                    malware_families=malware_list,
+                    malware_profiles=malware_profiles,
                     vendors=json.loads(r["vendors_json"] or "[]"),
                     max_cvss=r["max_cvss"],
                     max_epss=r["max_epss"],
@@ -1521,6 +1714,107 @@ class Database:
             for r in rows:
                 prof = self._row_to_threat_actor(r)
                 keys = {prof.name.lower(), *(a.lower() for a in prof.aliases)}
+                for k in keys & wanted:
+                    result.setdefault(k, prof)
+        return result
+
+    # ---- Malpedia Malware Family Encyclopedia ----
+
+    @staticmethod
+    def _row_to_malware_family(row: sqlite3.Row) -> MalwareFamilyProfileOut:
+        return MalwareFamilyProfileOut(
+            name=row["name"],
+            common_name=row["common_name"],
+            aliases=json.loads(row["aliases_json"] or "[]"),
+            platform=row["platform"] or "multi",
+            actors=json.loads(row["actors_json"] or "[]"),
+            description=row["description"] or "",
+            references=json.loads(row["references_json"] or "[]"),
+            malpedia_url=row["malpedia_url"] or "",
+            yara_url=row["yara_url"],
+            source=row["source"] or "Malpedia (MISP Galaxy)",
+        )
+
+    def upsert_malware_families(self, families: list[dict[str, Any]]) -> int:
+        if not families:
+            return 0
+        now = utc_now_iso()
+        with self.connect() as conn:
+            conn.executemany(
+                """
+                INSERT INTO malware_families
+                (name, common_name, aliases_json, platform, actors_json, description,
+                 references_json, malpedia_url, yara_url, source, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(name) DO UPDATE SET
+                    common_name = excluded.common_name,
+                    aliases_json = CASE WHEN excluded.aliases_json = '[]' THEN malware_families.aliases_json ELSE excluded.aliases_json END,
+                    platform = excluded.platform,
+                    actors_json = CASE WHEN excluded.actors_json = '[]' THEN malware_families.actors_json ELSE excluded.actors_json END,
+                    description = CASE WHEN excluded.description = '' THEN malware_families.description ELSE excluded.description END,
+                    references_json = CASE WHEN excluded.references_json = '[]' THEN malware_families.references_json ELSE excluded.references_json END,
+                    malpedia_url = CASE WHEN excluded.malpedia_url = '' THEN malware_families.malpedia_url ELSE excluded.malpedia_url END,
+                    yara_url = COALESCE(excluded.yara_url, malware_families.yara_url),
+                    source = excluded.source,
+                    updated_at = excluded.updated_at
+                """,
+                [
+                    (
+                        str(f["name"]).strip().lower(),
+                        str(f.get("common_name") or f["name"]).strip(),
+                        json.dumps(f.get("aliases", [])),
+                        str(f.get("platform") or "multi").strip().lower(),
+                        json.dumps(f.get("actors", [])),
+                        str(f.get("description") or "").strip(),
+                        json.dumps(f.get("references", [])),
+                        str(f.get("malpedia_url") or "").strip(),
+                        f.get("yara_url"),
+                        str(f.get("source") or "Malpedia (MISP Galaxy)"),
+                        now,
+                    )
+                    for f in families
+                    if f.get("name")
+                ],
+            )
+        return len(families)
+
+    def list_malware_families(
+        self,
+        *,
+        search: str | None = None,
+        platform: str | None = None,
+        limit: int = 200,
+    ) -> list[MalwareFamilyProfileOut]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if search and search.strip():
+            like = f"%{search.strip()}%"
+            clauses.append(
+                "(name LIKE ? OR common_name LIKE ? OR aliases_json LIKE ? OR actors_json LIKE ? OR description LIKE ?)"
+            )
+            params.extend([like, like, like, like, like])
+        if platform and platform.strip():
+            clauses.append("platform = ?")
+            params.append(platform.strip().lower())
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        params.append(limit)
+        with self.connect() as conn:
+            rows = conn.execute(
+                f"SELECT * FROM malware_families {where_sql} ORDER BY common_name ASC LIMIT ?",
+                params,
+            ).fetchall()
+            return [self._row_to_malware_family(r) for r in rows]
+
+    def get_malware_families_map(self, names: list[str]) -> dict[str, MalwareFamilyProfileOut]:
+        if not names:
+            return {}
+        wanted = {n.strip().lower() for n in names if n and n.strip()}
+        result: dict[str, MalwareFamilyProfileOut] = {}
+        with self.connect() as conn:
+            rows = conn.execute("SELECT * FROM malware_families").fetchall()
+            for r in rows:
+                prof = self._row_to_malware_family(r)
+                keys = {prof.name.lower(), prof.common_name.lower(), *(a.lower() for a in prof.aliases)}
                 for k in keys & wanted:
                     result.setdefault(k, prof)
         return result
@@ -2392,6 +2686,13 @@ class Database:
                 enrichment = {}
         except Exception:
             enrichment = {}
+        corr_raw: list[str] = []
+        if "corroborating_sources_json" in row.keys():
+            try:
+                corr_raw = json.loads(row["corroborating_sources_json"] or "[]")
+            except Exception:
+                corr_raw = []
+        corr_sources = list(dict.fromkeys([row["source_name"], *(s for s in corr_raw if s)]))
         return IOCOut(
             id=row["id"],
             ioc_type=ioc_type,
@@ -2404,6 +2705,8 @@ class Database:
             attack_vector=row["attack_vector"],
             mitre_techniques=json.loads(row["mitre_techniques_json"] or "[]"),
             source_name=row["source_name"],
+            corroborating_sources=corr_sources,
+            corroboration_count=len(corr_sources),
             reference_url=row["reference_url"],
             cluster_id=row["cluster_id"],
             tags=json.loads(row["tags_json"] or "[]"),
@@ -2416,9 +2719,19 @@ class Database:
             enrichment=enrichment,
         )
 
-    def update_ioc_enrichment(self, ioc_id: int, enrichment: dict[str, Any], *, add_tags: list[str] | None = None) -> None:
+    def update_ioc_enrichment(
+        self,
+        ioc_id: int,
+        enrichment: dict[str, Any],
+        *,
+        add_tags: list[str] | None = None,
+        add_mitre: list[str] | None = None,
+    ) -> None:
         with self.connect() as conn:
-            row = conn.execute("SELECT enrichment_json, tags_json FROM iocs WHERE id = ?", (ioc_id,)).fetchone()
+            row = conn.execute(
+                "SELECT enrichment_json, tags_json, mitre_techniques_json FROM iocs WHERE id = ?",
+                (ioc_id,),
+            ).fetchone()
             if not row:
                 return
             try:
@@ -2428,23 +2741,18 @@ class Database:
             except Exception:
                 existing = {}
             existing.update(enrichment)
-            if add_tags:
-                tags = sorted(set(json.loads(row["tags_json"] or "[]")) | set(add_tags))
-                conn.execute(
-                    "UPDATE iocs SET enrichment_json = ?, tags_json = ? WHERE id = ?",
-                    (json.dumps(existing), json.dumps(tags), ioc_id),
-                )
-            else:
-                conn.execute(
-                    "UPDATE iocs SET enrichment_json = ? WHERE id = ?",
-                    (json.dumps(existing), ioc_id),
-                )
+            tags = sorted(set(json.loads(row["tags_json"] or "[]")) | set(add_tags or []))
+            mitre = sorted(set(json.loads(row["mitre_techniques_json"] or "[]")) | set(add_mitre or []))
+            conn.execute(
+                "UPDATE iocs SET enrichment_json = ?, tags_json = ?, mitre_techniques_json = ? WHERE id = ?",
+                (json.dumps(existing), json.dumps(tags), json.dumps(mitre), ioc_id),
+            )
 
     def upsert_ioc(self, payload: IOCCreate) -> IOCOut:
         now_dt = datetime.now(timezone.utc).replace(microsecond=0)
         now_iso = now_dt.isoformat().replace("+00:00", "Z")
         norm_val = payload.value.strip()
-        if payload.ioc_type in ("sha256", "md5", "sha1", "domain"):
+        if payload.ioc_type in ("sha256", "md5", "sha1", "ja3", "domain"):
             norm_val = norm_val.lower()
         ttl = payload.ttl_days if payload.ttl_days is not None else IOC_DEFAULT_TTL_DAYS.get(payload.ioc_type, 14)
         first_seen = payload.first_seen_at or now_iso
@@ -2468,7 +2776,15 @@ class Database:
                 merged_mitre = sorted(
                     set(json.loads(existing["mitre_techniques_json"] or "[]")) | set(payload.mitre_techniques)
                 )
-                new_conf = max(existing["confidence"], payload.confidence)
+                prev_corr = (
+                    json.loads(existing["corroborating_sources_json"] or "[]")
+                    if "corroborating_sources_json" in existing.keys()
+                    else []
+                )
+                merged_corr = list(dict.fromkeys([existing["source_name"], *prev_corr, payload.source_name]))
+                # Slight confidence boost when corroborated across multiple distinct feeds
+                corr_bonus = min(15, max(0, len(merged_corr) - 1) * 5)
+                new_conf = min(100, max(existing["confidence"], payload.confidence) + (corr_bonus if payload.source_name not in prev_corr and payload.source_name != existing["source_name"] else 0))
                 new_exp = max(existing["expires_at"], expires_at)
                 new_status = existing["status"]
                 if new_status != "revoked":
@@ -2481,6 +2797,7 @@ class Database:
                         threat_actor = COALESCE(?, threat_actor),
                         attack_vector = COALESCE(?, attack_vector),
                         mitre_techniques_json = ?,
+                        corroborating_sources_json = ?,
                         reference_url = COALESCE(?, reference_url),
                         cluster_id = COALESCE(?, cluster_id),
                         tags_json = ?,
@@ -2496,6 +2813,7 @@ class Database:
                         payload.threat_actor,
                         payload.attack_vector,
                         json.dumps(merged_mitre),
+                        json.dumps(merged_corr),
                         payload.reference_url,
                         payload.cluster_id,
                         json.dumps(merged_tags),
@@ -2512,9 +2830,9 @@ class Database:
                     """
                     INSERT INTO iocs (
                         ioc_type, value, confidence, malware_family, threat_actor, attack_vector,
-                        mitre_techniques_json, source_name, reference_url, cluster_id, tags_json,
-                        first_seen_at, last_seen_at, expires_at, ttl_days, status
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        mitre_techniques_json, source_name, corroborating_sources_json, reference_url,
+                        cluster_id, tags_json, first_seen_at, last_seen_at, expires_at, ttl_days, status
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         payload.ioc_type,
@@ -2525,6 +2843,7 @@ class Database:
                         payload.attack_vector,
                         json.dumps(sorted(set(payload.mitre_techniques))),
                         payload.source_name,
+                        json.dumps([payload.source_name]),
                         payload.reference_url,
                         payload.cluster_id,
                         json.dumps(sorted(set(payload.tags))),
@@ -2538,6 +2857,53 @@ class Database:
                 row = conn.execute("SELECT * FROM iocs WHERE id = ?", (cur.lastrowid,)).fetchone()
             assert row is not None
             return self._row_to_ioc(row, now_iso)
+
+    def link_iocs_to_clusters(self) -> int:
+        """Link unlinked active IOCs to matching clusters via reference_url -> article.cluster_id or CVE tags."""
+        linked = 0
+        with self.connect() as conn:
+            # 1. Exact article URL -> cluster_id lookup (links all blog-extracted IOCs directly to parent cluster)
+            url_to_cluster: dict[str, int] = {}
+            for row in conn.execute(
+                "SELECT url, cluster_id FROM articles WHERE cluster_id IS NOT NULL"
+            ).fetchall():
+                cu = canonicalize_article_url(row["url"])
+                if cu:
+                    url_to_cluster[cu] = int(row["cluster_id"])
+
+            # 2. CVE -> newest highest-priority cluster lookup
+            cve_to_cluster: dict[str, int] = {}
+            for row in conn.execute(
+                "SELECT id, cves_json FROM clusters ORDER BY priority_score DESC, last_seen DESC"
+            ).fetchall():
+                cid = int(row["id"])
+                for cve in json.loads(row["cves_json"] or "[]"):
+                    cve_to_cluster.setdefault(str(cve).upper(), cid)
+
+            for ioc_row in conn.execute(
+                "SELECT id, reference_url, tags_json FROM iocs WHERE status = 'active' AND cluster_id IS NULL"
+            ).fetchall():
+                target_cid: int | None = None
+                if ioc_row["reference_url"]:
+                    cu = canonicalize_article_url(ioc_row["reference_url"])
+                    target_cid = url_to_cluster.get(cu)
+                if target_cid is None:
+                    try:
+                        tags = json.loads(ioc_row["tags_json"] or "[]")
+                    except Exception:
+                        tags = []
+                    for t in tags:
+                        tu = str(t).upper()
+                        if tu.startswith("CVE-") and tu in cve_to_cluster:
+                            target_cid = cve_to_cluster[tu]
+                            break
+                if target_cid is not None:
+                    conn.execute(
+                        "UPDATE iocs SET cluster_id = ? WHERE id = ?",
+                        (target_cid, ioc_row["id"]),
+                    )
+                    linked += 1
+        return linked
 
     def expire_stale_iocs(self) -> int:
         now_iso = utc_now_iso()

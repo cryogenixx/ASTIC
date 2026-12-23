@@ -15,6 +15,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from .alerts import evaluate_alert_rules, seed_starter_alert_rules
+from .allowlist import get_allowlist
 from .auth import (
     SESSION_COOKIE_NAME,
     build_okta_authorize_url,
@@ -43,11 +44,13 @@ from .database import Database
 from .demo_data import seed_demo_data
 from .enrichment import enrich_iocs
 from .extraction import ATTACK_VECTOR_RULES, THREAT_ACTOR_KEYWORDS, VENDOR_KEYWORDS
+from .feed_quality import compute_all_source_qualities
 from .hunt_cql import generate_cql_hunt_for_cluster
 from .ingestion import ingest_sources, test_feed
 from .integrations import list_integrations, save_integration_key, test_integration_connection
 from .intel_feeds import check_hudson_rock_domain
 from .misp_export import export_clusters_to_misp, push_clusters_to_misp
+from .stix_taxii import export_clusters_to_stix2, export_iocs_to_stix2, parse_stix2_bundle
 from .models import (
     AlertEvalResult,
     AlertEventOut,
@@ -101,6 +104,7 @@ from .models import (
     SourceOut,
     SourceUpdate,
     StatsOut,
+    StixImportResult,
     UserOut,
 )
 from .relevance import score_cluster_relevance
@@ -640,6 +644,43 @@ def create_app(
     ) -> list[SourceOut]:
         return db.list_sources(enabled_only=enabled_only, category=category)
 
+    @app.get("/api/sources/quality")
+    def get_sources_quality(
+        _auth: tuple[UserOut | None, SessionOut | None] = Depends(require_session),
+    ) -> dict[str, Any]:
+        qualities = compute_all_source_qualities(db)
+        sources = db.list_sources()
+        grade_counts: dict[str, int] = {"A": 0, "B": 0, "C": 0, "D": 0, "F": 0}
+        unhealthy_count = 0
+        stale_count = 0
+        items: list[dict[str, Any]] = []
+        for s in sources:
+            q = qualities.get(s.id) or s.quality
+            if q is None:
+                continue
+            grade_counts[q.grade] = grade_counts.get(q.grade, 0) + 1
+            if q.grade == "F" or q.consecutive_failures >= 3 or q.freshness_status == "failing":
+                unhealthy_count += 1
+            if q.freshness_status == "stale":
+                stale_count += 1
+            items.append(
+                {
+                    "id": s.id,
+                    "name": s.name,
+                    "category": s.category,
+                    "feed_type": s.feed_type,
+                    "enabled": s.enabled,
+                    "quality": q.model_dump(),
+                }
+            )
+        return {
+            "total_sources": len(sources),
+            "grade_counts": grade_counts,
+            "unhealthy_count": unhealthy_count,
+            "stale_count": stale_count,
+            "sources": items,
+        }
+
     @app.get("/api/sources/{source_id}", response_model=SourceOut)
     def get_source(
         source_id: int,
@@ -688,7 +729,14 @@ def create_app(
         payload: FeedTestRequest,
         _auth: tuple[UserOut | None, SessionOut | None] = Depends(require_session),
     ) -> FeedTestResponse:
-        return test_feed(str(payload.url), feed_type=payload.feed_type, db=db)
+        return test_feed(
+            str(payload.url),
+            feed_type=payload.feed_type,
+            db=db,
+            taxii_collection_id=payload.taxii_collection_id,
+            auth_header_name=payload.auth_header_name,
+            auth_secret=payload.auth_secret,
+        )
 
     @app.post("/api/sources/reset-defaults")
     def reset_defaults(_auth: tuple[UserOut | None, SessionOut | None] = Depends(require_session)) -> dict[str, int]:
@@ -831,6 +879,17 @@ def create_app(
                 cluster.relevance = score_cluster_relevance(cluster, profile)
         return cluster
 
+    @app.get("/api/clusters/{cluster_id}/iocs", response_model=list[IOCOut])
+    def list_cluster_iocs(
+        cluster_id: int,
+        limit: int = Query(default=50, ge=1, le=200),
+        _auth: tuple[UserOut | None, SessionOut | None] = Depends(require_session),
+    ) -> list[IOCOut]:
+        cluster = db.get_cluster(cluster_id)
+        if not cluster:
+            raise HTTPException(status_code=404, detail="Cluster not found")
+        return db.list_active_iocs_for_cluster(cluster, limit=limit)
+
     @app.get("/api/cves", response_model=list[CveEnrichment])
     def list_cves(
         kev_only: bool = False,
@@ -855,6 +914,42 @@ def create_app(
         _auth: tuple[UserOut | None, SessionOut | None] = Depends(require_session),
     ) -> list[dict[str, Any]]:
         return [p.model_dump() for p in db.list_threat_actors(search=search, limit=limit)]
+
+    @app.get("/api/malware-families")
+    def list_malware_families_endpoint(
+        search: str | None = None,
+        platform: str | None = None,
+        active_only: bool = False,
+        limit: int = Query(default=200, ge=1, le=1000),
+        _auth: tuple[UserOut | None, SessionOut | None] = Depends(require_session),
+    ) -> list[dict[str, Any]]:
+        families = db.list_malware_families(
+            search=search,
+            platform=platform,
+            limit=1000 if active_only else limit,
+        )
+        cluster_hits: dict[str, int] = {}
+        for cl in db.list_clusters(limit=250):
+            for fam in getattr(cl, "malware_families", []) or []:
+                k = fam.strip().lower()
+                if k:
+                    cluster_hits[k] = cluster_hits.get(k, 0) + 1
+        ioc_hits: dict[str, int] = {}
+        for ioc in db.list_iocs(include_expired=False, limit=500):
+            if ioc.malware_family:
+                k = ioc.malware_family.strip().lower()
+                if k:
+                    ioc_hits[k] = ioc_hits.get(k, 0) + 1
+        enriched: list[dict[str, Any]] = []
+        for f in families:
+            keys = {f.name.lower(), f.common_name.lower(), *(a.lower() for a in f.aliases)}
+            c_cnt = sum(cluster_hits.get(k, 0) for k in keys)
+            i_cnt = sum(ioc_hits.get(k, 0) for k in keys)
+            if active_only and (c_cnt + i_cnt) == 0:
+                continue
+            enriched.append({**f.model_dump(), "cluster_count": c_cnt, "ioc_count": i_cnt})
+        enriched.sort(key=lambda m: (-(m["cluster_count"] + m["ioc_count"]), m["common_name"].lower()))
+        return enriched[:limit]
 
     # ---- Briefings & Scheduled Digests ----
 
@@ -962,6 +1057,54 @@ def create_app(
             misp_url=payload.misp_url,
             misp_api_key=payload.misp_api_key,
         )
+
+    # ---- STIX 2.1 Bundle Export ----
+
+    @app.get("/api/export/stix")
+    def export_stix(
+        cluster_id: int | None = None,
+        hours: int | None = Query(default=168, ge=1, le=2160),
+        cadence: str | None = None,
+        min_score: float = Query(default=0.0, ge=0.0, le=100.0),
+        kev_only: bool = False,
+        include_iocs: bool = True,
+        iocs_only: bool = False,
+        tlp: str = Query(default="tlp:clear", pattern="^tlp:(clear|green|amber|red)$"),
+        download: bool = False,
+        _auth: tuple[UserOut | None, SessionOut | None] = Depends(require_session),
+    ) -> JSONResponse:
+        today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        if iocs_only:
+            iocs = db.list_iocs(include_expired=False, limit=300)
+            payload = export_iocs_to_stix2(iocs, tlp=tlp)
+            filename = f"astic-stix2-iocs-{today}.json"
+        elif cluster_id is not None:
+            cluster = db.get_cluster(cluster_id)
+            if not cluster:
+                raise HTTPException(status_code=404, detail="Cluster not found")
+            iocs_map = {cluster.id: db.list_active_iocs_for_cluster(cluster)} if include_iocs else None
+            payload = export_clusters_to_stix2([cluster], iocs_by_cluster=iocs_map, tlp=tlp)
+            filename = f"astic-stix2-cluster-{cluster_id}.json"
+        else:
+            cadence_hours = {"daily": 24, "24h": 24, "3d": 72, "trend_3d": 72, "72h": 72, "weekly": 168, "7d": 168}
+            eff_hours = cadence_hours.get(cadence.lower(), hours) if cadence else hours
+            since_iso: str | None = None
+            if eff_hours is not None:
+                dt = datetime.now(timezone.utc) - timedelta(hours=eff_hours)
+                since_iso = dt.replace(microsecond=0).isoformat().replace("+00:00", "Z")
+            clusters = db.list_clusters(
+                kev_only=kev_only,
+                min_priority=min_score if min_score > 0 else None,
+                since_iso=since_iso,
+                sort="priority",
+                limit=100,
+            )
+            iocs_map = {c.id: db.list_active_iocs_for_cluster(c) for c in clusters} if include_iocs else None
+            payload = export_clusters_to_stix2(clusters, iocs_by_cluster=iocs_map, tlp=tlp)
+            filename = f"astic-stix2-bundle-{today}.json"
+
+        headers = {"Content-Disposition": f'attachment; filename="{filename}"'} if download else {}
+        return JSONResponse(content=payload, headers=headers)
 
     # ---- Per-User & Shared Watchlist Alerting Rules ----
 
@@ -1146,6 +1289,55 @@ def create_app(
         _auth: tuple[UserOut | None, SessionOut | None] = Depends(require_session),
     ) -> dict[str, int]:
         return {"expired_count": db.expire_stale_iocs()}
+
+    @app.post("/api/iocs/import-stix", response_model=StixImportResult)
+    def import_stix_endpoint(
+        payload: dict[str, Any],
+        _auth: tuple[UserOut | None, SessionOut | None] = Depends(require_session),
+    ) -> StixImportResult:
+        if not isinstance(payload, dict):
+            raise HTTPException(status_code=400, detail="Expected a STIX 2.1 bundle JSON object")
+        if isinstance(payload.get("bundle"), dict):
+            bundle_obj = payload["bundle"]
+        else:
+            bundle_obj = payload
+        if not isinstance(bundle_obj.get("objects"), list):
+            raise HTTPException(
+                status_code=400,
+                detail="Invalid STIX 2.1 bundle: missing 'objects' list",
+            )
+        source_name = str(payload.get("source_name") or "STIX 2.1 Import").strip()[:160] or "STIX 2.1 Import"
+        stats: dict[str, Any] = {}
+        try:
+            _, _entries, iocs = parse_stix2_bundle(
+                json.dumps(bundle_obj).encode("utf-8"),
+                source_name=source_name,
+                allowlist=get_allowlist(db),
+                stats_out=stats,
+            )
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Failed to parse STIX 2.1 bundle: {exc}")
+
+        imported = 0
+        warnings: list[str] = []
+        for ioc in iocs:
+            try:
+                db.upsert_ioc(ioc)
+                imported += 1
+            except Exception as exc:
+                warnings.append(f"Skipped {ioc.ioc_type}:{ioc.value}: {exc}")
+        if imported > 0:
+            db.link_iocs_to_clusters()
+
+        return StixImportResult(
+            objects_parsed=int(stats.get("objects_parsed", len(bundle_obj["objects"]))),
+            iocs_imported=imported,
+            iocs_dropped_allowlist=int(stats.get("dropped", 0)),
+            actors_imported=int(stats.get("actors_count", 0)),
+            malware_imported=int(stats.get("malware_count", 0)),
+            cves_linked=list(stats.get("cves_linked", [])),
+            warnings=warnings[:20],
+        )
 
     # ---- Adversary Activity: Org Watch Profile, Ransomware Leaks & IAB/Stealer Exposures ----
 

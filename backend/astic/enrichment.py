@@ -24,6 +24,8 @@ NUCLEI_CVES_INDEX_URL = "https://raw.githubusercontent.com/projectdiscovery/nucl
 SHODAN_INTERNETDB_URL = "https://internetdb.shodan.io/{ip}"
 GREYNOISE_COMMUNITY_URL = "https://api.greynoise.io/v3/community/{ip}"
 OTX_INDICATOR_URL = "https://otx.alienvault.com/api/v1/indicators/{section}/{value}/general"
+ABUSEIPDB_CHECK_URL = "https://api.abuseipdb.com/api/v2/check?ipAddress={ip}&maxAgeInDays=90"
+CROWDSEC_SMOKE_URL = "https://cti.api.crowdsec.net/v2/smoke/{ip}"
 
 POC_URL_HINTS = (
     "exploit-db.com",
@@ -815,49 +817,186 @@ def fetch_otx_indicator(
         return None
 
 
+def fetch_abuseipdb(
+    ip: str,
+    api_key: str,
+    http: urllib3.PoolManager | None = None,
+) -> dict[str, Any] | None:
+    """AbuseIPDB API v2 lookup (1,000 free checks/day) for abuse confidence, reports, ISP & usage type."""
+    pool = http or _http_pool()
+    try:
+        resp = pool.request(
+            "GET",
+            ABUSEIPDB_CHECK_URL.format(ip=ip),
+            headers={"Key": api_key, "Accept": "application/json"},
+        )
+        if resp.status != 200:
+            return None
+        payload = json.loads(resp.data.decode("utf-8", errors="replace"))
+        data = payload.get("data") if isinstance(payload, dict) else None
+        if not isinstance(data, dict):
+            return None
+        return {
+            "abuse_confidence_score": int(data.get("abuseConfidenceScore") or 0),
+            "total_reports": int(data.get("totalReports") or 0),
+            "country_code": data.get("countryCode"),
+            "isp": data.get("isp"),
+            "usage_type": data.get("usageType"),
+            "domain": data.get("domain"),
+            "is_whitelisted": bool(data.get("isWhitelisted")),
+            "is_tor": bool(data.get("isTor")),
+            "last_reported_at": data.get("lastReportedAt"),
+            "checked_at": utc_now_iso(),
+        }
+    except Exception as exc:
+        logger.debug("AbuseIPDB lookup failed for %s: %s", ip, exc)
+        return None
+
+
+def fetch_crowdsec_cti(
+    ip: str,
+    api_key: str,
+    http: urllib3.PoolManager | None = None,
+) -> dict[str, Any] | None:
+    """CrowdSec CTI Smoke API lookup (~50 free/day) for behaviors, ATT&CK techniques, and exploited CVEs."""
+    pool = http or _http_pool()
+    try:
+        resp = pool.request(
+            "GET",
+            CROWDSEC_SMOKE_URL.format(ip=ip),
+            headers={"x-api-key": api_key, "Accept": "application/json"},
+        )
+        if resp.status == 404:
+            # Cache miss so we don't spend daily quota re-checking unknown IPs
+            return {"reputation": "unknown", "behaviors": [], "cves": [], "mitre_techniques": [], "checked_at": utc_now_iso()}
+        if resp.status != 200:
+            return None
+        data = json.loads(resp.data.decode("utf-8", errors="replace"))
+        if not isinstance(data, dict):
+            return None
+        behaviors: list[str] = []
+        for b in data.get("behaviors") or []:
+            name = b.get("name") if isinstance(b, dict) else b
+            if name and str(name) not in behaviors:
+                behaviors.append(str(name))
+        mitre: list[str] = []
+        for t in data.get("mitre_techniques") or []:
+            tid = t.get("name") if isinstance(t, dict) else t
+            if tid and str(tid).upper() not in mitre:
+                mitre.append(str(tid).upper())
+        cves: list[str] = []
+        for c in data.get("cves") or []:
+            cid = str(c).upper().strip()
+            if cid and cid not in cves:
+                cves.append(cid)
+        cls_raw = (data.get("classifications") or {}).get("classifications") or []
+        classifications = [
+            str(item.get("name") if isinstance(item, dict) else item)
+            for item in cls_raw[:6]
+            if item
+        ]
+        loc = data.get("location") if isinstance(data.get("location"), dict) else {}
+        return {
+            "reputation": data.get("reputation") or "unknown",
+            "background_noise": data.get("background_noise"),
+            "background_noise_score": data.get("background_noise_score"),
+            "ip_range_24_reputation": data.get("ip_range_24_reputation"),
+            "behaviors": behaviors[:8],
+            "cves": cves[:8],
+            "mitre_techniques": mitre[:8],
+            "classifications": classifications,
+            "as_name": data.get("as_name"),
+            "location_country": loc.get("country"),
+            "checked_at": utc_now_iso(),
+        }
+    except Exception as exc:
+        logger.debug("CrowdSec CTI lookup failed for %s: %s", ip, exc)
+        return None
+
+
 def enrich_iocs(
     db: Database,
     *,
     http: urllib3.PoolManager | None = None,
-    max_lookups: int = 15,
+    max_lookups: int = 40,
     max_greynoise_lookups: int = 5,
+    max_abuseipdb_lookups: int = 40,
+    max_crowdsec_lookups: int = 10,
 ) -> int:
-    """Enrich active IOCs with keyless Shodan InternetDB plus optional GreyNoise & AlienVault OTX."""
-    iocs = db.list_iocs(include_expired=False, limit=120)
+    """Priority-budgeted IOC enrichment: cluster-linked & corroborated IPs first, with 24h/72h caching."""
+    iocs = db.list_iocs(include_expired=False, limit=250)
     if not iocs:
         return 0
+
+    # Spend limited community quotas on highest-value indicators first:
+    # 1. cluster-linked, 2. multi-source corroborated, 3. confidence, 4. recency
+    iocs.sort(
+        key=lambda i: (
+            1 if i.cluster_id is not None else 0,
+            1 if getattr(i, "corroboration_count", 1) >= 2 else 0,
+            getattr(i, "corroboration_count", 1),
+            i.confidence,
+            i.last_seen_at or "",
+        ),
+        reverse=True,
+    )
 
     pool = http or _http_pool()
     gn_key = get_integration_key(db, "greynoise")
     otx_key = get_integration_key(db, "otx")
+    abuseipdb_key = get_integration_key(db, "abuseipdb")
+    crowdsec_key = get_integration_key(db, "crowdsec")
     now_dt = datetime.now(timezone.utc)
 
-    def _stale(block: Any) -> bool:
+    def _stale(block: Any, ttl_seconds: int = 86_400) -> bool:
         if not isinstance(block, dict) or not block.get("checked_at"):
             return True
         try:
             ts = datetime.fromisoformat(str(block["checked_at"]).replace("Z", "+00:00"))
-            return (now_dt - ts).total_seconds() >= 86400
+            return (now_dt - ts).total_seconds() >= ttl_seconds
         except Exception:
             return True
 
     enriched = 0
     gn_used = 0
+    abuse_used = 0
+    cs_used = 0
     for ioc in iocs:
         if enriched >= max_lookups:
             break
         curr = ioc.enrichment or {}
         updates: dict[str, Any] = {}
         new_tags: list[str] = []
+        new_mitre: list[str] = []
 
         if ioc.ioc_type == "ip":
-            if _stale(curr.get("shodan")):
+            if _stale(curr.get("shodan"), 86_400):
                 shodan_res = fetch_shodan_internetdb(ioc.value, pool)
                 if shodan_res:
                     updates["shodan"] = shodan_res
                     if shodan_res.get("vulns"):
                         new_tags.append("shodan-vulns")
-            if gn_key and gn_used < max_greynoise_lookups and _stale(curr.get("greynoise")):
+            if abuseipdb_key and abuse_used < max_abuseipdb_lookups and _stale(curr.get("abuseipdb"), 86_400):
+                ab_res = fetch_abuseipdb(ioc.value, abuseipdb_key, pool)
+                if ab_res:
+                    abuse_used += 1
+                    updates["abuseipdb"] = ab_res
+                    if ab_res.get("abuse_confidence_score", 0) >= 75:
+                        new_tags.append("abuseipdb-high")
+                    if ab_res.get("is_tor"):
+                        new_tags.append("tor-exit")
+            if crowdsec_key and cs_used < max_crowdsec_lookups and _stale(curr.get("crowdsec"), 259_200):
+                cs_res = fetch_crowdsec_cti(ioc.value, crowdsec_key, pool)
+                if cs_res:
+                    cs_used += 1
+                    updates["crowdsec"] = cs_res
+                    if cs_res.get("reputation") == "malicious":
+                        new_tags.append("crowdsec-malicious")
+                    if cs_res.get("cves"):
+                        new_tags.append("crowdsec-cve")
+                    if cs_res.get("mitre_techniques"):
+                        new_mitre.extend(cs_res["mitre_techniques"])
+            if gn_key and gn_used < max_greynoise_lookups and _stale(curr.get("greynoise"), 259_200):
                 gn_res = fetch_greynoise_community(ioc.value, gn_key, pool)
                 if gn_res:
                     gn_used += 1
@@ -869,7 +1008,7 @@ def enrich_iocs(
                     if gn_res.get("classification") == "malicious":
                         new_tags.append("greynoise-malicious")
 
-        if otx_key and ioc.ioc_type in ("ip", "domain", "sha256", "sha1", "md5") and _stale(curr.get("otx")):
+        if otx_key and ioc.ioc_type in ("ip", "domain", "sha256", "sha1", "md5") and _stale(curr.get("otx"), 86_400):
             otx_res = fetch_otx_indicator(ioc.ioc_type, ioc.value, otx_key, pool)
             if otx_res:
                 updates["otx"] = otx_res
@@ -877,7 +1016,12 @@ def enrich_iocs(
                     new_tags.append("otx-pulses")
 
         if updates:
-            db.update_ioc_enrichment(ioc.id, updates, add_tags=new_tags or None)
+            db.update_ioc_enrichment(
+                ioc.id,
+                updates,
+                add_tags=new_tags or None,
+                add_mitre=new_mitre or None,
+            )
             enriched += 1
 
     return enriched

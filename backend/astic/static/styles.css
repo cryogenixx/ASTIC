@@ -2521,3 +2521,139 @@ body {
   }
 }
 
+/* ---- Awesome-TI Upgrade: Feed Quality Grades, Malpedia, Corroboration & Health Watch ---- */
+
+.sources-quality-summary {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 8px;
+  font-size: 11.5px;
+}
+
+.grade-pill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 24px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 800;
+  letter-spacing: 0.03em;
+  border: 1px solid var(--border);
+}
+
+.grade-A {
+  background: color-mix(in srgb, var(--low) 20%, transparent);
+  color: var(--low);
+  border-color: color-mix(in srgb, var(--low) 55%, transparent);
+}
+
+.grade-B {
+  background: color-mix(in srgb, var(--accent) 18%, transparent);
+  color: var(--accent-text);
+  border-color: color-mix(in srgb, var(--accent) 50%, transparent);
+}
+
+.grade-C {
+  background: color-mix(in srgb, var(--med, #eab308) 18%, transparent);
+  color: var(--med, #ca8a04);
+  border-color: color-mix(in srgb, var(--med, #eab308) 50%, transparent);
+}
+
+.grade-D {
+  background: color-mix(in srgb, var(--high) 18%, transparent);
+  color: var(--high);
+  border-color: color-mix(in srgb, var(--high) 55%, transparent);
+}
+
+.grade-F {
+  background: color-mix(in srgb, var(--crit) 20%, transparent);
+  color: var(--crit);
+  border-color: color-mix(in srgb, var(--crit) 55%, transparent);
+}
+
+.pill-malware {
+  background: color-mix(in srgb, var(--high) 14%, var(--bg-elevated));
+  color: var(--high);
+  border-color: color-mix(in srgb, var(--high) 42%, var(--border));
+}
+
+.pill-corrob {
+  background: color-mix(in srgb, var(--low) 15%, var(--bg-elevated));
+  color: var(--low);
+  border-color: color-mix(in srgb, var(--low) 45%, var(--border));
+  font-weight: 700;
+}
+
+.pill-abuse-high {
+  background: color-mix(in srgb, var(--crit) 18%, var(--bg-elevated));
+  color: var(--crit);
+  border-color: color-mix(in srgb, var(--crit) 55%, var(--border));
+  font-weight: 700;
+}
+
+.pill-abuse-med {
+  background: color-mix(in srgb, var(--high) 16%, var(--bg-elevated));
+  color: var(--high);
+  border-color: color-mix(in srgb, var(--high) 48%, var(--border));
+}
+
+.pill-crowdsec {
+  background: color-mix(in srgb, var(--accent) 16%, var(--bg-elevated));
+  color: var(--accent-text);
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--border));
+}
+
+.digest-health-strip {
+  grid-column: 1 / -1;
+  margin-top: 8px;
+  padding: 10px 12px;
+  border-radius: var(--radius-md);
+  background: color-mix(in srgb, var(--high) 10%, var(--bg-elevated));
+  border: 1px solid color-mix(in srgb, var(--high) 45%, var(--border));
+  font-size: 12px;
+}
+
+.digest-health-strip.has-failing {
+  background: color-mix(in srgb, var(--crit) 10%, var(--bg-elevated));
+  border-color: color-mix(in srgb, var(--crit) 48%, var(--border));
+}
+
+.digest-health-items {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.taxii-auth-fields {
+  padding: 10px;
+  border-radius: var(--radius-md);
+  background: var(--bg-elevated);
+  border: 1px dashed var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.drawer-ioc-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.drawer-ioc-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 10px;
+  border-radius: var(--radius-md);
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
+  flex-wrap: wrap;
+}

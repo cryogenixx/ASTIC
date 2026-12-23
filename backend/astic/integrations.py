@@ -197,6 +197,120 @@ INTEGRATION_PROVIDERS: list[dict[str, Any]] = [
             "No API key or signup required — automatically refreshed during enrichment runs.",
         ],
     },
+    {
+        "id": "abuseipdb",
+        "name": "AbuseIPDB",
+        "category": "ioc_enrichment",
+        "requires_key": True,
+        "env_var": "ASTIC_ABUSEIPDB_API_KEY",
+        "alt_env_vars": ["ABUSEIPDB_API_KEY"],
+        "github_secret": "ASTIC_ABUSEIPDB_API_KEY",
+        "signup_url": "https://www.abuseipdb.com/register",
+        "docs_url": "https://docs.abuseipdb.com/",
+        "free_tier": "Free Individual plan (1,000 IP checks/day, 100 block checks/day)",
+        "summary": "Scores IP IOCs with crowd-reported abuse confidence (0-100%), report volume, ISP/hosting provider, Tor exit status, and usage type.",
+        "capabilities": [
+            "Abuse Confidence Score (0-100%) and total community report count",
+            "ISP, domain, country, usage type (Data Center / Hosting / Residential)",
+            "Whitelist and Tor exit flags with 24-hour SQLite caching",
+        ],
+        "setup_steps": [
+            "Register a free account at https://www.abuseipdb.com/register (Individual / Free plan).",
+            "Open Account -> API (https://www.abuseipdb.com/account/api) and click Create Key.",
+            "Copy the generated API v2 key, paste it below (or set ASTIC_ABUSEIPDB_API_KEY), and click Test Connection.",
+            "For GitHub Actions / Pages forks: add ASTIC_ABUSEIPDB_API_KEY under Settings -> Secrets and variables -> Actions.",
+        ],
+    },
+    {
+        "id": "crowdsec",
+        "name": "CrowdSec CTI (Smoke API)",
+        "category": "ioc_enrichment",
+        "requires_key": True,
+        "env_var": "ASTIC_CROWDSEC_API_KEY",
+        "alt_env_vars": ["CROWDSEC_API_KEY"],
+        "github_secret": "ASTIC_CROWDSEC_API_KEY",
+        "signup_url": "https://app.crowdsec.net/signup",
+        "docs_url": "https://docs.crowdsec.net/u/cti_api/getting_started/",
+        "free_tier": "Free Community CTI plan (~50 IP lookups/day; priority-budgeted & cached 72h)",
+        "summary": "Enriches highest-priority cluster-linked and corroborated IP IOCs with real-world attack behaviors, MITRE ATT&CK tags, and exploited CVEs.",
+        "capabilities": [
+            "Reputation verdict (malicious / suspicious / benign) + background noise score",
+            "Real-world attack behaviors (http:exploit, ssh:bruteforce, cve probes) & CVEs",
+            "MITRE ATT&CK techniques mapped automatically onto IP IOCs",
+        ],
+        "setup_steps": [
+            "Create a free CrowdSec Console account at https://app.crowdsec.net/signup.",
+            "Navigate to CTI -> API Keys in the left menu (or https://app.crowdsec.net/settings/api-keys).",
+            "Click Create Key, copy your CTI Smoke API key, paste it below (or set ASTIC_CROWDSEC_API_KEY), and click Test Connection.",
+            "ASTIC automatically spends this quota on cluster-linked and multi-source corroborated IPs first, caching hits for 72h.",
+        ],
+    },
+    {
+        "id": "malpedia",
+        "name": "Malpedia API (Optional YARA)",
+        "category": "malware_enrichment",
+        "requires_key": True,
+        "env_var": "ASTIC_MALPEDIA_API_KEY",
+        "alt_env_vars": ["MALPEDIA_API_KEY"],
+        "github_secret": "ASTIC_MALPEDIA_API_KEY",
+        "signup_url": "https://malpedia.caad.fkie.fraunhofer.de/register",
+        "docs_url": "https://malpedia.caad.fkie.fraunhofer.de/usage/api",
+        "free_tier": "Optional vetted researcher key for direct YARA rules (core Malpedia encyclopedia is already keyless via MISP Galaxy)",
+        "summary": "Adds optional authenticated Fraunhofer Malpedia API access for direct family YARA rule downloads on top of ASTIC's keyless MISP Galaxy baseline.",
+        "capabilities": [
+            "Direct Malpedia API key verification & TLP:WHITE/GREEN YARA rule links",
+            "Complements keyless Malpedia MISP Galaxy aliases, actors & descriptions",
+            "Completely optional — core Malpedia cards work without this key",
+        ],
+        "setup_steps": [
+            "Request a vetted defender/researcher account at https://malpedia.caad.fkie.fraunhofer.de/register.",
+            "Once approved, sign in to Malpedia and open your Profile / API Token settings.",
+            "Copy your API token, paste it below (or set ASTIC_MALPEDIA_API_KEY), and click Test Connection.",
+            "Note: if you do not have a vetted account, ASTIC still provides Malpedia family enrichment keylessly via MISP Galaxy.",
+        ],
+    },
+    {
+        "id": "malpedia_galaxy",
+        "name": "Malpedia Encyclopedia (MISP Galaxy)",
+        "category": "keyless_enrichment",
+        "requires_key": False,
+        "env_var": None,
+        "alt_env_vars": [],
+        "github_secret": None,
+        "signup_url": "https://malpedia.caad.fkie.fraunhofer.de/",
+        "docs_url": "https://github.com/MISP/misp-galaxy",
+        "free_tier": "Always free & keyless (~3,500+ malware families synced from MISP Galaxy)",
+        "summary": "Enriches clusters, IOCs, and the Adversary Malware Families tab with canonical family names, aliases, platforms, actor links, and references.",
+        "capabilities": [
+            "Canonical malware family naming (like ETDA Threat Group Cards for malware)",
+            "Aliases, platform tags, linked threat actors & Malpedia detail links",
+            "Synced every 24h from MISP/misp-galaxy with offline curated fallback",
+        ],
+        "setup_steps": [
+            "No API key or signup required — enabled automatically during ingestion.",
+        ],
+    },
+    {
+        "id": "tranco_allowlist",
+        "name": "Tranco Top-100K Benign Allowlist",
+        "category": "keyless_enrichment",
+        "requires_key": False,
+        "env_var": None,
+        "alt_env_vars": [],
+        "github_secret": None,
+        "signup_url": "https://tranco-list.eu/",
+        "docs_url": "https://tranco-list.eu/methodology",
+        "free_tier": "Always free & keyless (daily Tranco Top-100K + RFC bogon + vendor allowlist)",
+        "summary": "Strict false-positive suppressor that drops benign bare domains, vendor docs, and bogon/DNS IPs while preserving explicit payload URLs on shared hosts.",
+        "capabilities": [
+            "Daily-cached Tranco Top-100K probable whitelist on bare domains",
+            "Drops RFC1918, TEST-NET, bogon, public DNS IPs & filename lookalikes",
+            "Powers strict gating for Blog IOC Auto-Extractor, DigitalSide & STIX imports",
+        ],
+        "setup_steps": [
+            "No API key or signup required — refreshed every 24 hours automatically.",
+        ],
+    },
 ]
 
 PROVIDERS_BY_ID: dict[str, dict[str, Any]] = {p["id"]: p for p in INTEGRATION_PROVIDERS}
@@ -235,6 +349,9 @@ def _get_env_key(provider_id: str) -> str | None:
         "greynoise": settings.greynoise_api_key,
         "otx": settings.otx_api_key,
         "abusech": settings.abusech_auth_key,
+        "abuseipdb": settings.abuseipdb_api_key,
+        "crowdsec": settings.crowdsec_api_key,
+        "malpedia": settings.malpedia_api_key,
     }
     fallback = attr_map.get(provider_id)
     return fallback.strip() if isinstance(fallback, str) and fallback.strip() else None
@@ -453,6 +570,41 @@ def test_integration_connection(
             )
             ok = resp.status in (200, 302)
             msg = "Nuclei CVE template index reachable." if ok else f"Nuclei index returned HTTP {resp.status}."
+        elif provider_id == "abuseipdb":
+            resp = http.request(
+                "GET",
+                "https://api.abuseipdb.com/api/v2/check?ipAddress=8.8.8.8&maxAgeInDays=30",
+                headers={"Key": str(key), "Accept": "application/json"},
+            )
+            ok = resp.status == 200
+            msg = "Authenticated with AbuseIPDB API v2 (1,000 free checks/day)." if ok else f"AbuseIPDB returned HTTP {resp.status}."
+        elif provider_id == "crowdsec":
+            resp = http.request(
+                "GET",
+                "https://cti.api.crowdsec.net/v2/smoke/8.8.8.8",
+                headers={"x-api-key": str(key), "Accept": "application/json"},
+            )
+            ok = resp.status in (200, 404)
+            msg = "Authenticated with CrowdSec CTI Smoke API." if ok else f"CrowdSec CTI returned HTTP {resp.status}."
+        elif provider_id == "malpedia":
+            resp = http.request(
+                "GET",
+                "https://malpedia.caad.fkie.fraunhofer.de/api/check/apikey",
+                headers={"Authorization": f"apitoken {key}", "Accept": "application/json"},
+            )
+            ok = resp.status == 200
+            msg = "Authenticated with Fraunhofer Malpedia API (YARA access enabled)." if ok else f"Malpedia API returned HTTP {resp.status}."
+        elif provider_id == "malpedia_galaxy":
+            resp = http.request(
+                "HEAD",
+                "https://raw.githubusercontent.com/MISP/misp-galaxy/main/clusters/malpedia.json",
+            )
+            ok = resp.status in (200, 302)
+            msg = "MISP Galaxy Malpedia catalog reachable (keyless)." if ok else f"MISP Galaxy returned HTTP {resp.status}."
+        elif provider_id == "tranco_allowlist":
+            resp = http.request("HEAD", "https://tranco-list.eu/top-1m.csv.zip")
+            ok = resp.status in (200, 302)
+            msg = "Tranco Top-100K allowlist reachable (keyless)." if ok else f"Tranco returned HTTP {resp.status}."
         else:
             return IntegrationTestResponse(ok=False, provider_id=provider_id, message="Unsupported provider.")
 

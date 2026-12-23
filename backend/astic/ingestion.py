@@ -18,11 +18,18 @@ from .database import Database, utc_now_iso
 from .enrichment import enrich_cves
 from .extraction import clean_html, extract_entities
 from .intel_feeds import (
+    parse_dshield_blocklist,
+    parse_feodo_json,
+    parse_honeylabs_json,
+    parse_ipsum_text,
     parse_loldrivers_json,
     parse_lolrmm_json,
     parse_malwarebazaar_csv,
     parse_malwarebazaar_json,
     parse_ransomware_live_json,
+    parse_spamhaus_drop_json,
+    parse_sslbl_csv,
+    parse_text_domain_list,
     parse_text_ip_list,
     parse_text_url_list,
     parse_threatfox_json,
@@ -628,10 +635,51 @@ def _request_feed(
     return resp, None
 
 
-def test_feed(url: str, feed_type: str = "rss", *, db: Database | None = None) -> FeedTestResponse:
+def test_feed(
+    url: str,
+    feed_type: str = "rss",
+    *,
+    db: Database | None = None,
+    taxii_collection_id: str | None = None,
+    auth_header_name: str | None = None,
+    auth_secret: str | None = None,
+) -> FeedTestResponse:
     """Fetch and parse a candidate feed URL to verify validity before saving."""
+    from .allowlist import get_allowlist
+    from .stix_taxii import discover_taxii2_collections, fetch_taxii2_feed, parse_stix2_bundle
+
     pool = _http_pool()
+    al = get_allowlist(db, auto_sync=False)
     try:
+        if feed_type == "taxii2":
+            api_root, cols, terr = discover_taxii2_collections(
+                url,
+                auth_header_name=auth_header_name,
+                auth_secret=auth_secret,
+                http=pool,
+            )
+            if not terr and cols and "/objects" not in url.lower():
+                samples = [f"{c.get('title') or c.get('id')} ({c.get('id')})" for c in cols[:5]]
+                return FeedTestResponse(
+                    ok=True,
+                    title=f"TAXII 2.1 ({api_root})",
+                    entry_count=len(cols),
+                    sample_titles=samples,
+                )
+            title, entries, iocs, err = fetch_taxii2_feed(
+                url,
+                collection_id=taxii_collection_id,
+                auth_header_name=auth_header_name,
+                auth_secret=auth_secret,
+                allowlist=al,
+                http=pool,
+                max_objects=15,
+            )
+            if err:
+                return FeedTestResponse(ok=False, error=err)
+            samples = [f"[{i.ioc_type}] {i.value}" for i in iocs[:4]] or [e["title"] for e in entries[:4]]
+            return FeedTestResponse(ok=True, title=title, entry_count=len(iocs) + len(entries), sample_titles=samples)
+
         resp, req_err = _request_feed(pool, url, feed_type, db=db)
         if req_err or resp is None:
             return FeedTestResponse(ok=False, error=req_err or "Failed to fetch feed")
@@ -684,13 +732,45 @@ def test_feed(url: str, feed_type: str = "rss", *, db: Database | None = None) -
             samples = [f"[sha256] {i.value[:20]}... ({i.malware_family or 'Malware'})" for i in iocs[:4]]
             count = len(iocs)
         elif feed_type == "text_ip_list":
-            title, _, iocs = parse_text_ip_list(resp.data, source_url=url, max_items=10)
+            title, _, iocs = parse_text_ip_list(resp.data, source_url=url, max_items=10, allowlist=al)
             samples = [f"[ip] {i.value}" for i in iocs[:4]]
             count = len(iocs)
+        elif feed_type == "text_domain_list":
+            title, _, iocs = parse_text_domain_list(resp.data, source_url=url, max_items=10, allowlist=al)
+            samples = [f"[domain] {i.value}" for i in iocs[:4]]
+            count = len(iocs)
         elif feed_type == "text_url_list":
-            title, _, iocs = parse_text_url_list(resp.data, source_url=url, max_items=10)
+            title, _, iocs = parse_text_url_list(resp.data, source_url=url, max_items=10, allowlist=al)
             samples = [f"[url] {i.value[:70]}" for i in iocs[:4]]
             count = len(iocs)
+        elif feed_type == "ipsum_text":
+            title, _, iocs = parse_ipsum_text(resp.data, source_url=url, max_items=10, allowlist=al)
+            samples = [f"[ip] {i.value} (conf {i.confidence}%)" for i in iocs[:4]]
+            count = len(iocs)
+        elif feed_type == "honeylabs_json":
+            title, _, iocs = parse_honeylabs_json(resp.data, source_url=url, max_items=10, allowlist=al)
+            samples = [f"[{i.ioc_type}] {i.value}" for i in iocs[:4]]
+            count = len(iocs)
+        elif feed_type == "feodo_json":
+            title, _, iocs = parse_feodo_json(resp.data, max_items=10, allowlist=al)
+            samples = [f"[ip] {i.value} ({i.malware_family})" for i in iocs[:4]]
+            count = len(iocs)
+        elif feed_type == "sslbl_csv":
+            title, _, iocs = parse_sslbl_csv(resp.data, max_items=10, allowlist=al)
+            samples = [f"[{i.ioc_type}] {i.value}" for i in iocs[:4]]
+            count = len(iocs)
+        elif feed_type == "dshield_blocklist":
+            title, _, iocs = parse_dshield_blocklist(resp.data, source_url=url, max_items=10, allowlist=al)
+            samples = [f"[cidr] {i.value}" for i in iocs[:4]]
+            count = len(iocs)
+        elif feed_type == "spamhaus_drop_json":
+            title, _, iocs = parse_spamhaus_drop_json(resp.data, source_url=url, max_items=10, allowlist=al)
+            samples = [f"[cidr] {i.value} ({i.malware_family})" for i in iocs[:4]]
+            count = len(iocs)
+        elif feed_type == "stix2_json":
+            title, entries, iocs = parse_stix2_bundle(resp.data, source_url=url, allowlist=al, max_items=15)
+            samples = [f"[{i.ioc_type}] {i.value}" for i in iocs[:4]] or [e["title"] for e in entries[:4]]
+            count = len(iocs) + len(entries)
         else:
             title, entries = parse_xml_feed(resp.data, max_items=5, base_url=url)
             samples = [e["title"] for e in entries[:4]]
@@ -710,6 +790,7 @@ def _fetch_single_source(
     pool: urllib3.PoolManager,
     *,
     db: Database | None = None,
+    allowlist: Any = None,
 ) -> tuple[
     SourceOut,
     list[dict[str, str]],
@@ -717,59 +798,139 @@ def _fetch_single_source(
     list[IOCCreate],
     list[RansomwareVictimCreate],
     str | None,
+    dict[str, int],
 ]:
+    stats: dict[str, int] = {"raw_seen": 0, "dropped": 0}
     try:
         ft = source.feed_type
+        if ft == "taxii2":
+            from .stix_taxii import fetch_taxii2_feed
+
+            hname, secret = db.get_source_auth(source.id) if db is not None else (source.auth_header_name, None)
+            _, entries, iocs, terr = fetch_taxii2_feed(
+                source.url,
+                collection_id=source.taxii_collection_id,
+                auth_header_name=hname or source.auth_header_name,
+                auth_secret=secret,
+                source_name=source.name,
+                allowlist=allowlist,
+                http=pool,
+                max_objects=150,
+                stats_out=stats,
+            )
+            return source, entries, None, iocs, [], terr, stats
+
         resp, req_err = _request_feed(pool, source.url, ft, db=db)
         if req_err or resp is None:
-            return source, [], None, [], [], req_err or "Failed to fetch feed"
+            return source, [], None, [], [], req_err or "Failed to fetch feed", stats
         if ft == "cisa_kev_json":
             _, entries, kev_map = parse_cisa_kev_json(resp.data)
-            return source, entries, kev_map, [], [], None
+            stats["raw_seen"] = len(entries)
+            return source, entries, kev_map, [], [], None, stats
         if ft == "k8s_cve_json":
             _, entries = parse_k8s_cve_json(resp.data)
-            return source, entries, None, [], [], None
+            stats["raw_seen"] = len(entries)
+            return source, entries, None, [], [], None, stats
         if ft == "apple_security_html":
             _, entries = parse_apple_security_html(resp.data, base_url=source.url)
-            return source, entries, None, [], [], None
+            stats["raw_seen"] = len(entries)
+            return source, entries, None, [], [], None, stats
         if ft == "broadcom_vmsa_json":
             _, entries = parse_broadcom_vmsa_json(resp.data)
-            return source, entries, None, [], [], None
+            stats["raw_seen"] = len(entries)
+            return source, entries, None, [], [], None, stats
         if ft == "redhat_cvrf_json":
             _, entries = parse_redhat_cvrf_json(resp.data)
-            return source, entries, None, [], [], None
+            stats["raw_seen"] = len(entries)
+            return source, entries, None, [], [], None, stats
         if ft == "ransomware_live_json":
             _, entries, victims = parse_ransomware_live_json(resp.data)
-            return source, entries, None, [], victims, None
+            stats["raw_seen"] = len(victims)
+            return source, entries, None, [], victims, None, stats
         if ft == "loldrivers_json":
             _, entries, iocs = parse_loldrivers_json(resp.data)
-            return source, entries, None, iocs, [], None
+            stats["raw_seen"] = len(entries) + len(iocs)
+            return source, entries, None, iocs, [], None, stats
         if ft == "lolrmm_json":
             _, entries = parse_lolrmm_json(resp.data)
-            return source, entries, None, [], [], None
+            stats["raw_seen"] = len(entries)
+            return source, entries, None, [], [], None, stats
         if ft == "threatfox_json":
             _, entries, iocs = parse_threatfox_json(resp.data)
-            return source, entries, None, iocs, [], None
+            stats["raw_seen"] = len(iocs)
+            return source, entries, None, iocs, [], None, stats
         if ft == "urlhaus_json":
             _, entries, iocs = parse_urlhaus_json(resp.data)
-            return source, entries, None, iocs, [], None
+            stats["raw_seen"] = len(iocs)
+            return source, entries, None, iocs, [], None, stats
         if ft == "malwarebazaar_json":
             _, entries, iocs = parse_malwarebazaar_json(resp.data)
-            return source, entries, None, iocs, [], None
+            stats["raw_seen"] = len(iocs)
+            return source, entries, None, iocs, [], None, stats
         if ft == "malwarebazaar_csv":
             _, entries, iocs = parse_malwarebazaar_csv(resp.data)
-            return source, entries, None, iocs, [], None
+            stats["raw_seen"] = len(iocs)
+            return source, entries, None, iocs, [], None, stats
         if ft == "text_ip_list":
-            _, entries, iocs = parse_text_ip_list(resp.data, source_name=source.name, source_url=source.url)
-            return source, entries, None, iocs, [], None
+            _, entries, iocs = parse_text_ip_list(
+                resp.data, source_name=source.name, source_url=source.url, allowlist=allowlist, stats_out=stats
+            )
+            return source, entries, None, iocs, [], None, stats
+        if ft == "text_domain_list":
+            _, entries, iocs = parse_text_domain_list(
+                resp.data, source_name=source.name, source_url=source.url, allowlist=allowlist, stats_out=stats
+            )
+            return source, entries, None, iocs, [], None, stats
         if ft == "text_url_list":
-            _, entries, iocs = parse_text_url_list(resp.data, source_name=source.name, source_url=source.url)
-            return source, entries, None, iocs, [], None
-        _, entries = parse_xml_feed(resp.data, base_url=source.url)
-        entries = [e for e in entries if _should_keep_entry(source, e)]
-        return source, entries, None, [], [], None
+            _, entries, iocs = parse_text_url_list(
+                resp.data, source_name=source.name, source_url=source.url, allowlist=allowlist, stats_out=stats
+            )
+            return source, entries, None, iocs, [], None, stats
+        if ft == "ipsum_text":
+            _, entries, iocs = parse_ipsum_text(
+                resp.data, source_name=source.name, source_url=source.url, allowlist=allowlist, stats_out=stats
+            )
+            return source, entries, None, iocs, [], None, stats
+        if ft == "honeylabs_json":
+            _, entries, iocs = parse_honeylabs_json(
+                resp.data, source_name=source.name, source_url=source.url, allowlist=allowlist, stats_out=stats
+            )
+            return source, entries, None, iocs, [], None, stats
+        if ft == "feodo_json":
+            _, entries, iocs = parse_feodo_json(
+                resp.data, source_name=source.name, allowlist=allowlist, stats_out=stats
+            )
+            return source, entries, None, iocs, [], None, stats
+        if ft == "sslbl_csv":
+            _, entries, iocs = parse_sslbl_csv(
+                resp.data, source_name=source.name, allowlist=allowlist, stats_out=stats
+            )
+            return source, entries, None, iocs, [], None, stats
+        if ft == "dshield_blocklist":
+            _, entries, iocs = parse_dshield_blocklist(
+                resp.data, source_name=source.name, source_url=source.url, allowlist=allowlist, stats_out=stats
+            )
+            return source, entries, None, iocs, [], None, stats
+        if ft == "spamhaus_drop_json":
+            _, entries, iocs = parse_spamhaus_drop_json(
+                resp.data, source_name=source.name, source_url=source.url, allowlist=allowlist, stats_out=stats
+            )
+            return source, entries, None, iocs, [], None, stats
+        if ft == "stix2_json":
+            from .stix_taxii import parse_stix2_bundle
+
+            _, entries, iocs = parse_stix2_bundle(
+                resp.data, source_name=source.name, source_url=source.url, allowlist=allowlist, stats_out=stats
+            )
+            return source, entries, None, iocs, [], None, stats
+
+        _, raw_entries = parse_xml_feed(resp.data, base_url=source.url)
+        entries = [e for e in raw_entries if _should_keep_entry(source, e)]
+        stats["raw_seen"] = len(raw_entries)
+        stats["dropped"] = max(0, len(raw_entries) - len(entries))
+        return source, entries, None, [], [], None, stats
     except Exception as exc:
-        return source, [], None, [], [], str(exc)
+        return source, [], None, [], [], str(exc), stats
 
 
 def ingest_sources(
@@ -779,7 +940,10 @@ def ingest_sources(
     enrich: bool = True,
     recluster: bool = True,
 ) -> IngestResult:
-    """Fetch enabled RSS/JSON/CSV sources concurrently, persist IOCs & victims, enrich CVEs & IOCs, and re-cluster."""
+    """Fetch enabled feeds, auto-extract blog IOCs, gate via Tranco allowlist, sync ETDA/Malpedia, re-cluster, link IOCs & priority-enrich."""
+    from .allowlist import get_allowlist
+    from .ioc_extractor import MAX_BLOG_HTML_FETCHES_PER_RUN, fetch_and_extract_blog_iocs
+
     started = time.monotonic()
     db.expire_stale_iocs()
     sources = db.list_sources(enabled_only=source_ids is None)
@@ -788,6 +952,8 @@ def ingest_sources(
         sources = [s for s in sources if s.id in id_set]
 
     pool = _http_pool()
+    allowlist = get_allowlist(db, auto_sync=enrich, http=pool)
+
     details: list[IngestSourceResult] = []
     new_articles_total = 0
     succeeded = 0
@@ -795,11 +961,15 @@ def ingest_sources(
     discovered_cves: set[str] = set()
     signals_by_cve: dict[str, list[str]] = {}
     kev_catalog: dict[str, dict[str, Any]] | None = None
+    blog_html_budget = MAX_BLOG_HTML_FETCHES_PER_RUN
 
     with ThreadPoolExecutor(max_workers=min(settings.max_concurrent_fetches, max(1, len(sources)))) as executor:
-        futures = [executor.submit(_fetch_single_source, s, pool, db=db) for s in sources]
+        futures = [
+            executor.submit(_fetch_single_source, s, pool, db=db, allowlist=allowlist)
+            for s in sources
+        ]
         for fut in as_completed(futures):
-            src, entries, maybe_kev, parsed_iocs, parsed_victims, err = fut.result()
+            src, entries, maybe_kev, parsed_iocs, parsed_victims, err, stats = fut.result()
             if maybe_kev:
                 kev_catalog = maybe_kev
             if err:
@@ -818,6 +988,7 @@ def ingest_sources(
 
             succeeded += 1
             src_new = 0
+            entries_with_entities: list[tuple[dict[str, str], Any, bool]] = []
             for entry in entries:
                 pub_year = int(entry["published_at"][:4]) if entry.get("published_at", "")[:4].isdigit() else None
                 entities = extract_entities(
@@ -846,20 +1017,47 @@ def ingest_sources(
                         "mitre_techniques": entities.mitre_techniques,
                         "attack_vectors": entities.attack_vectors,
                         "threat_actors": entities.threat_actors,
+                        "malware_families": entities.malware_families or [],
                         "vendors": entities.vendors,
                         "exploit_signals": entities.exploit_signals,
                     }
                 )
                 if is_new:
                     src_new += 1
+                entries_with_entities.append((entry, entities, is_new))
+
+            # Auto-extract defanged IOCs from eligible high-trust research/DFIR/supply-chain blogs
+            blog_dropped = 0
+            if entries_with_entities and blog_html_budget >= 0:
+                blog_iocs, blog_dropped, used_fetches = fetch_and_extract_blog_iocs(
+                    src.name,
+                    src.category,
+                    src.feed_type,
+                    src.tags,
+                    entries_with_entities,
+                    allowlist=allowlist,
+                    http=pool,
+                    remaining_html_budget=blog_html_budget,
+                )
+                blog_html_budget = max(0, blog_html_budget - used_fetches)
+                if blog_iocs:
+                    parsed_iocs = [*parsed_iocs, *blog_iocs]
 
             for ioc_payload in parsed_iocs:
                 db.upsert_ioc(ioc_payload)
             for victim_payload in parsed_victims:
                 db.upsert_ransomware_victim(victim_payload)
 
+            new_count = src_new + len(parsed_iocs) + len(parsed_victims)
             new_articles_total += src_new
-            db.update_source_fetch_status(src.id, status="ok", error=None)
+            db.update_source_fetch_status(
+                src.id,
+                status="ok",
+                error=None,
+                new_items=new_count,
+                raw_seen=stats.get("raw_seen", 0) + blog_dropped,
+                dropped=stats.get("dropped", 0) + blog_dropped,
+            )
             details.append(
                 IngestSourceResult(
                     source_id=src.id,
@@ -879,10 +1077,8 @@ def ingest_sources(
         )
 
     if enrich:
-        from .enrichment import enrich_iocs
+        from .malware_families import sync_malpedia_families
         from .threat_actors import sync_etda_threat_actors
-
-        enrich_iocs(db, http=pool, max_lookups=15)
 
         last_etda = db.get_meta("etda_last_sync_at")
         should_sync_etda = True
@@ -896,9 +1092,26 @@ def ingest_sources(
         if should_sync_etda:
             sync_etda_threat_actors(db, http=pool)
 
+        sync_malpedia_families(db, http=pool)
+
     clusters_built = 0
     if recluster:
         clusters_built = rebuild_clusters(db)
+
+    # Link blog-extracted & CVE-tagged IOCs directly to parent clusters BEFORE spending IP enrichment quotas
+    db.link_iocs_to_clusters()
+
+    if enrich:
+        from .enrichment import enrich_iocs
+
+        enrich_iocs(
+            db,
+            http=pool,
+            max_lookups=40,
+            max_greynoise_lookups=5,
+            max_abuseipdb_lookups=40,
+            max_crowdsec_lookups=10,
+        )
 
     db.set_meta("last_ingest_at", utc_now_iso())
     duration = round(time.monotonic() - started, 2)

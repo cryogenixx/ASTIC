@@ -2,7 +2,7 @@ name: Update Intelligence & Deploy GitHub Pages
 
 on:
   schedule:
-    # Automatically refresh all 33 live CTI feeds, enrich CVEs/IOCs, and redeploy Pages every 6 hours
+    # Automatically refresh all 64 live CTI feeds, enrich CVEs/IOCs, and redeploy Pages every 6 hours
     - cron: "0 */6 * * *"
   push:
     branches: ["main", "initial-astic"]
@@ -62,6 +62,9 @@ jobs:
           ASTIC_NVD_API_KEY: ${{ secrets.ASTIC_NVD_API_KEY }}
           ASTIC_GREYNOISE_API_KEY: ${{ secrets.ASTIC_GREYNOISE_API_KEY }}
           ASTIC_OTX_API_KEY: ${{ secrets.ASTIC_OTX_API_KEY }}
+          ASTIC_ABUSEIPDB_API_KEY: ${{ secrets.ASTIC_ABUSEIPDB_API_KEY }}
+          ASTIC_CROWDSEC_API_KEY: ${{ secrets.ASTIC_CROWDSEC_API_KEY }}
+          ASTIC_MALPEDIA_API_KEY: ${{ secrets.ASTIC_MALPEDIA_API_KEY }}
         run: |
           mkdir -p data
           PYTHONPATH=backend python -c "from astic.database import Database; print('Added default feeds:', Database().reset_default_sources())"
@@ -111,7 +114,7 @@ jobs:
           print("\n".join(lines))
           PY
 
-      - name: Upload Markdown, HTML, and MISP digest artifacts
+      - name: Upload Markdown, HTML, MISP, and STIX 2.1 digest artifacts
         uses: actions/upload-artifact@v4
         with:
           name: astic-digests

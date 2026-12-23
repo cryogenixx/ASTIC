@@ -37,6 +37,7 @@ from .models import (
 )
 from .scheduler import compute_due_sources, poll_due_sources
 from .static_site import export_static_site
+from .stix_taxii import export_clusters_to_stix2, export_iocs_to_stix2
 
 FEED_TYPE_CHOICES = list(get_args(FeedType))
 
@@ -545,6 +546,76 @@ def cmd_export_misp(
     if output:
         output.write_text(rendered, encoding="utf-8")
         click.echo(f"Wrote {len(clusters)} MISP event(s) to {output}")
+    else:
+        click.echo(rendered)
+
+
+@cli.command("export-stix")
+@click.option("--cluster-id", type=int, default=None, help="Export a single cluster as a STIX 2.1 bundle.")
+@click.option("--hours", default=168, show_default=True, help="Lookback window in hours for bulk export.")
+@click.option("--min-score", default=0.0, show_default=True, help="Minimum priority score.")
+@click.option("--kev-only", is_flag=True, help="Only export CISA KEV clusters.")
+@click.option("--iocs-only", is_flag=True, help="Export only active IOCs as STIX 2.1 Indicator objects.")
+@click.option("--include-iocs/--no-include-iocs", default=True, show_default=True, help="Include linked active IOCs.")
+@click.option(
+    "--tlp",
+    default="tlp:clear",
+    show_default=True,
+    type=click.Choice(["tlp:clear", "tlp:green", "tlp:amber", "tlp:red"]),
+)
+@click.option("--output", "-o", type=click.Path(path_type=Path), default=None, help="Write STIX 2.1 JSON to file.")
+@click.pass_context
+def cmd_export_stix(
+    ctx: click.Context,
+    cluster_id: int | None,
+    hours: int,
+    min_score: float,
+    kev_only: bool,
+    iocs_only: bool,
+    include_iocs: bool,
+    tlp: str,
+    output: Path | None,
+) -> None:
+    """Export ASTIC intelligence, clusters, Malpedia/ETDA entities, and IOCs as a STIX 2.1 Bundle."""
+    db = _get_db(ctx)
+    if iocs_only:
+        iocs = db.list_iocs(include_expired=False, limit=300)
+        payload = export_iocs_to_stix2(iocs, tlp=tlp)
+        label = f"{len(iocs)} active IOC(s)"
+    elif cluster_id is not None:
+        cluster = db.get_cluster(cluster_id)
+        if not cluster:
+            click.echo(f"Error: cluster {cluster_id} not found.", err=True)
+            raise SystemExit(1)
+        iocs_map = {cluster.id: db.list_active_iocs_for_cluster(cluster)} if include_iocs else None
+        payload = export_clusters_to_stix2([cluster], iocs_by_cluster=iocs_map, tlp=tlp)
+        label = f"cluster #{cluster_id} ({len(payload.get('objects', []))} STIX objects)"
+    else:
+        since_iso = (
+            (datetime.now(timezone.utc) - timedelta(hours=hours))
+            .replace(microsecond=0)
+            .isoformat()
+            .replace("+00:00", "Z")
+        )
+        clusters = db.list_clusters(
+            kev_only=kev_only,
+            min_priority=min_score if min_score > 0 else None,
+            since_iso=since_iso,
+            sort="priority",
+            limit=100,
+        )
+        iocs_map = (
+            {c.id: db.list_active_iocs_for_cluster(c) for c in clusters}
+            if include_iocs
+            else None
+        )
+        payload = export_clusters_to_stix2(clusters, iocs_by_cluster=iocs_map, tlp=tlp)
+        label = f"{len(clusters)} cluster(s) ({len(payload.get('objects', []))} STIX objects)"
+
+    rendered = json.dumps(payload, indent=2)
+    if output:
+        output.write_text(rendered, encoding="utf-8")
+        click.echo(f"Wrote STIX 2.1 bundle for {label} to {output}")
     else:
         click.echo(rendered)
 

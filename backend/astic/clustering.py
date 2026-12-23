@@ -742,6 +742,7 @@ def rebuild_clusters(db: Database, *, window_days: int | None = None) -> int:
         actors = sorted(set(member_actors))
         vendors = sorted(set(member_vendors))
         categories = sorted({m.source_category for m in members})
+        malware_families = sorted({mf for m in members for mf in (getattr(m, "malware_families", None) or []) if mf})
 
         # Deduplicate ATT&CK techniques and cross-enrich from ETDA actor profiles when sparse
         mitre_list = list(dict.fromkeys(member_mitre))
@@ -850,6 +851,7 @@ def rebuild_clusters(db: Database, *, window_days: int | None = None) -> int:
             "cves": cves,
             "mitre_techniques": mitre,
             "threat_actors": actors,
+            "malware_families": malware_families,
             "vendors": vendors,
             "max_cvss": max_cvss,
             "max_epss": max_epss,
